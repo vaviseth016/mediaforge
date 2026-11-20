@@ -239,6 +239,7 @@ def probe_url_content_type(
     content_type = ""
     content_length: int | None = None
 
+    need_get_fallback = False
     try:
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
             status_code = resp.status
@@ -248,31 +249,64 @@ def probe_url_content_type(
             if cl and cl.isdigit():
                 content_length = int(cl)
     except HTTPError as exc:
-        # Some CDNs reject HEAD (403 or 405 Method Not Allowed); fallback to range GET for first 1KB
-        if exc.code in (403, 405, 501):
+        # Many dynamic PDF/document/CDN endpoints reject HEAD (400, 403, 404, 405, 429, 500, 501)
+        if exc.code in (400, 403, 404, 405, 429, 500, 501):
+            need_get_fallback = True
+        else:
+            logger.debug("HEAD probe HTTP %d for %s", exc.code, url)
+    except (URLError, TimeoutError, OSError) as exc:
+        logger.debug("HEAD probe failed for %s (%s); trying GET probe", url, exc)
+        need_get_fallback = True
+
+    if need_get_fallback:
+        try:
+            get_headers = dict(headers)
+            get_headers["Range"] = "bytes=0-1024"
+            get_req = urllib.request.Request(url, headers=get_headers, method="GET")
+            with urllib.request.urlopen(get_req, timeout=timeout_seconds) as resp:
+                status_code = resp.status
+                resp_headers = dict(resp.headers.items())
+                content_type = resp.headers.get("Content-Type", "").strip()
+                cr = resp.headers.get("Content-Range", "")
+                m = re.search(r"/(\d+)$", cr)
+                if m:
+                    content_length = int(m.group(1))
+                else:
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        content_length = int(cl)
+        except Exception as inner_exc:
+            logger.debug("Range GET probe failed for %s: %s", url, inner_exc)
             try:
-                get_headers = dict(headers)
-                get_headers["Range"] = "bytes=0-1024"
-                get_req = urllib.request.Request(url, headers=get_headers, method="GET")
-                with urllib.request.urlopen(get_req, timeout=timeout_seconds) as resp:
-                    status_code = resp.status
-                    resp_headers = dict(resp.headers.items())
-                    content_type = resp.headers.get("Content-Type", "").strip()
-                    cr = resp.headers.get("Content-Range", "")
+                from curl_cffi import requests as cffi_requests  # type: ignore[import-untyped]
+
+                cffi_headers = dict(headers)
+                cffi_headers["Range"] = "bytes=0-1024"
+                cffi_resp = cffi_requests.get(
+                    url,
+                    headers=cffi_headers,
+                    impersonate="chrome",
+                    timeout=timeout_seconds,
+                    allow_redirects=True,
+                    stream=True,
+                )
+                try:
+                    status_code = int(cffi_resp.status_code)
+                    resp_headers = dict(cffi_resp.headers.items())
+                    content_type = str(cffi_resp.headers.get("Content-Type", "")).strip()
+                    cr = str(cffi_resp.headers.get("Content-Range", ""))
                     m = re.search(r"/(\d+)$", cr)
                     if m:
                         content_length = int(m.group(1))
                     else:
-                        cl = resp.headers.get("Content-Length")
-                        if cl and cl.isdigit():
+                        cl = str(cffi_resp.headers.get("Content-Length", ""))
+                        if cl.isdigit():
                             content_length = int(cl)
-            except Exception as inner_exc:
-                logger.debug("Range probe failed for %s: %s", url, inner_exc)
+                finally:
+                    cffi_resp.close()
+            except Exception as cffi_exc:
+                logger.debug("curl_cffi probe failed for %s: %s", url, cffi_exc)
                 content_type = ""
-        else:
-            logger.debug("HEAD probe HTTP %d for %s", exc.code, url)
-    except (URLError, TimeoutError, OSError) as exc:
-        logger.debug("Probe failed for %s: %s", url, exc)
 
     ext = extension_for_content_type(content_type)
     streaming = is_streaming_manifest(content_type, url)

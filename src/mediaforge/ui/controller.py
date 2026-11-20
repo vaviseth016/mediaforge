@@ -44,6 +44,7 @@ from mediaforge.downloader.cookies import (
 )
 from mediaforge.downloader.engine import YtdlpDownloadEngine
 from mediaforge.downloader.errors import ErrorCategory, ErrorDetails, categorize_exception
+from mediaforge.downloader.content_types import is_generic_file
 from mediaforge.downloader.direct_downloader import (
     DirectFileDownloader,
     is_direct_file_candidate,
@@ -2407,6 +2408,18 @@ class ApplicationController(QObject):
                     display_title=chosen_title,
                 )
                 job = DownloadJob(request)
+                payload_mime = str(payload.get("mime") or "").strip()
+                if payload_mime and is_generic_file(payload_mime, url):
+                    job.attach_metadata(
+                        MediaMetadata(
+                            media_id=url,
+                            source_url=url,
+                            title=chosen_title or "download",
+                            extractor="direct_file",
+                            webpage_url=page_url or url,
+                            media_type=MediaType.FILE,
+                        )
+                    )
 
                 should_enqueue = (dialog.action == "start")
                 self.queue.add(job, enqueue=should_enqueue)
@@ -2453,6 +2466,18 @@ class ApplicationController(QObject):
                 display_title=title,
             )
             job = DownloadJob(request)
+            payload_mime = str(payload.get("mime") or "").strip()
+            if payload_mime and is_generic_file(payload_mime, url):
+                job.attach_metadata(
+                    MediaMetadata(
+                        media_id=url,
+                        source_url=url,
+                        title=title or "download",
+                        extractor="direct_file",
+                        webpage_url=page_url or url,
+                        media_type=MediaType.FILE,
+                    )
+                )
             self.queue.add(job)
             quality_info = f" ({payload.get('quality')}p)" if payload.get("quality") and payload.get("quality") != "best" else ""
             format_info = f" [{payload.get('quality_label')}]" if payload.get("quality_label") else quality_info

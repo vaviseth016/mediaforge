@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import urllib.request
 
 from .content_types import (
+    DIRECT_MEDIA_EXTENSIONS,
     GENERIC_FILE_EXTENSIONS,
     ContentTypeProbeResult,
     extension_for_content_type,
@@ -67,6 +68,105 @@ MIN_MULTI_CONNECTION_SIZE = 256 * 1024
 
 # Maximum concurrent connections per file
 MAX_CONCURRENT_SEGMENTS = 16
+
+
+def has_generic_file_extension(filename: str | None) -> bool:
+    """Return True if *filename* ends with a recognized generic document/archive/binary extension."""
+    if not filename or "." not in filename:
+        return False
+    ext = filename.strip().rsplit(".", 1)[-1].lower()
+    return ext in GENERIC_FILE_EXTENSIONS
+
+
+def _load_netscape_cookie_jar(cookie_path: Path) -> http.cookiejar.CookieJar:
+    """Load a Netscape cookies.txt file INCLUDING ``#HttpOnly_`` session cookies.
+
+    Python's stdlib ``MozillaCookieJar.load()`` treats ``#HttpOnly_`` lines as comments and
+    silently skips them, breaking authenticated PDF/document downloads (Word Online, OneDrive,
+    SharePoint, Google Drive, banking/university portals). This parser preserves them properly.
+    """
+    jar = http.cookiejar.CookieJar()
+    raw_text = cookie_path.read_text(encoding="utf-8", errors="replace")
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        rest: dict[str, Any] = {}
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_") :]
+            rest["HttpOnly"] = None
+        elif line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, flag, path, secure_str, expires_str, name, value = parts[:7]
+        if not domain or not name:
+            continue
+        domain_specified = domain.startswith(".") or flag.upper() == "TRUE"
+        domain_initial_dot = domain.startswith(".")
+        secure = secure_str.upper() == "TRUE"
+        try:
+            exp_int = int(float(expires_str))
+            expires: int | None = exp_int if exp_int > 0 else None
+        except ValueError:
+            expires = None
+        cookie = http.cookiejar.Cookie(
+            version=0,
+            name=name,
+            value=value,
+            port=None,
+            port_specified=False,
+            domain=domain,
+            domain_specified=domain_specified,
+            domain_initial_dot=domain_initial_dot,
+            path=path or "/",
+            path_specified=bool(path),
+            secure=secure,
+            expires=expires,
+            discard=expires is None,
+            comment=None,
+            comment_url=None,
+            rest=rest,
+            rfc2109=False,
+        )
+        jar.set_cookie(cookie)
+    return jar
+
+
+def _cookie_header_for_url(cookie_jar: http.cookiejar.CookieJar | None, url: str) -> str:
+    """Extract the RFC-6265 ``Cookie`` request header for *url* from *cookie_jar*."""
+    if cookie_jar is None:
+        return ""
+    probe = urllib.request.Request(url)
+    cookie_jar.add_cookie_header(probe)
+    return str(probe.get_header("Cookie") or "")
+
+
+def _should_skip_head_probe(url: str) -> bool:
+    """Return True when *url* looks like a dynamic/tokenized download endpoint that may reject
+    HEAD requests or invalidate single-use tokens on probe requests."""
+    try:
+        parts = urlsplit(url)
+        path_lower = parts.path.lower()
+        query_lower = parts.query.lower()
+        if path_lower.endswith(("/download", "/export", "/request.pdf")):
+            return True
+        if query_lower and any(
+            marker in query_lower
+            for marker in (
+                "wopisrc=",
+                "downloadpdf",
+                "rndm=",
+                "export=download",
+                "format=pdf",
+                "action=download",
+            )
+        ):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def is_direct_file_candidate(url: str, content_type: str = "") -> bool:
@@ -283,15 +383,13 @@ class DirectFileDownloader:
         site_hdrs = get_site_headers(request.url)
         headers.update(site_hdrs)
 
-        # Cookie handling
+        # Cookie handling (uses custom Netscape parser so #HttpOnly_ session cookies are preserved!)
         cookie_jar: http.cookiejar.CookieJar | None = None
         if request.options.cookies and request.options.cookies.file_path:
             cookie_path = Path(request.options.cookies.file_path)
             if cookie_path.exists():
                 try:
-                    cj = http.cookiejar.MozillaCookieJar(str(cookie_path))
-                    cj.load(ignore_discard=True, ignore_expires=True)
-                    cookie_jar = cj
+                    cookie_jar = _load_netscape_cookie_jar(cookie_path)
                 except Exception as exc:
                     self.logger.warning("Failed to load cookie file %s: %s", cookie_path, exc)
 
@@ -299,68 +397,68 @@ class DirectFileDownloader:
         if cookie_jar:
             opener.add_handler(urllib.request.HTTPCookieProcessor(cookie_jar))
 
-        # 1. Probe remote file headers
-        probe_req = urllib.request.Request(request.url, headers=headers, method="HEAD")
+        # 1. Probe remote file headers (skipped for dynamic/single-use endpoints; never fatal on HEAD failure)
         resp_headers: dict[str, str] = {}
-        status_code = 0
         total_size: int | None = None
         content_disposition = ""
         accepts_ranges = False
-
         final_url = request.url
-        try:
-            with opener.open(probe_req, timeout=request.options.socket_timeout_seconds) as resp:
-                status_code = resp.status
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                content_disposition = resp.headers.get("Content-Disposition", "")
-                final_url = getattr(resp, "url", None) or request.url
-                cl = resp.headers.get("Content-Length")
-                if cl and cl.isdigit():
-                    total_size = int(cl)
-                accepts_ranges = "bytes" in resp_headers.get("accept-ranges", "").lower()
-        except HTTPError as exc:
-            # Fallback to Range GET if HEAD is forbidden, rate-limited, or unsupported (e.g. CDNs)
-            if exc.code in (400, 403, 405, 429, 501):
+        head_probe_succeeded = False
+
+        if not _should_skip_head_probe(request.url):
+            probe_req = urllib.request.Request(request.url, headers=headers, method="HEAD")
+            try:
+                with opener.open(probe_req, timeout=request.options.socket_timeout_seconds) as resp:
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    content_disposition = resp.headers.get("Content-Disposition", "")
+                    final_url = getattr(resp, "url", None) or request.url
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        total_size = int(cl)
+                    accepts_ranges = "bytes" in resp_headers.get("accept-ranges", "").lower()
+                    head_probe_succeeded = True
+            except HTTPError as exc:
+                # Dynamic PDF/document servers often reject HEAD with 400/401/403/404/405/429/500/501.
+                # Fall straight through to single-pass streaming GET (and curl_cffi fallback if needed)
+                # without wasting an extra Range probe that could invalidate one-time tokens.
+                self.logger.info(
+                    "HEAD probe returned HTTP %d for %s; falling back to direct streaming GET",
+                    exc.code,
+                    request.url,
+                )
                 if exc.code in (403, 429):
                     headers["User-Agent"] = rotate_user_agent(request.url)
-                try:
-                    get_hdrs = dict(headers)
-                    get_hdrs["Range"] = "bytes=0-1024"
-                    r_req = urllib.request.Request(request.url, headers=get_hdrs, method="GET")
-                    with opener.open(r_req, timeout=request.options.socket_timeout_seconds) as resp:
-                        status_code = resp.status
-                        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                        final_url = getattr(resp, "url", None) or request.url
-                        content_disposition = resp.headers.get("Content-Disposition", "")
-                        cr = resp.headers.get("Content-Range", "")
-                        m = re.search(r"/(\d+)$", cr)
-                        if m:
-                            total_size = int(m.group(1))
-                            accepts_ranges = True
-                        else:
-                            cl = resp.headers.get("Content-Length")
-                            if cl and cl.isdigit():
-                                total_size = int(cl)
-                            accepts_ranges = resp.status == 206
-                except Exception as inner_exc:
-                    return self._fail_result(request, started_at, inner_exc)
-            else:
-                return self._fail_result(request, started_at, exc)
-        except Exception as exc:
-            return self._fail_result(request, started_at, exc)
+            except Exception as exc:
+                self.logger.info(
+                    "HEAD probe failed for %s (%s); falling back to direct streaming GET",
+                    request.url,
+                    exc,
+                )
 
         token.raise_if_cancelled()
 
-        # 2. Determine target filename and path
+        # 2. Determine target filename and path (may be refined from live GET headers when HEAD was skipped)
+        output_dir = Path(request.options.output_directory).expanduser()
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        def _prepare_target_path(
+            cd_header: str, r_headers: dict[str, str], resolved_url: str
+        ) -> tuple[Path, str]:
+            name = self._determine_filename(
+                request, cd_header, r_headers, final_url=resolved_url
+            )
+            path = output_dir / name
+            if path.exists() and request.options.overwrite_policy is OverwritePolicy.RENAME:
+                path = unique_path(path)
+            return path, name
+
         filename = self._determine_filename(
             request, content_disposition, resp_headers, final_url=final_url
         )
-        output_dir = Path(request.options.output_directory).expanduser()
-        output_dir.mkdir(parents=True, exist_ok=True)
         target_path = output_dir / filename
 
-        # Handle OverwritePolicy
-        if target_path.exists():
+        # Handle OverwritePolicy.SKIP early when HEAD already gave exact filename & size
+        if head_probe_succeeded and target_path.exists():
             if request.options.overwrite_policy is OverwritePolicy.SKIP:
                 if total_size is None or target_path.stat().st_size == total_size:
                     emit(
@@ -386,6 +484,8 @@ class DirectFileDownloader:
                     )
             elif request.options.overwrite_policy is OverwritePolicy.RENAME:
                 target_path = unique_path(target_path)
+        elif not head_probe_succeeded and target_path.exists() and request.options.overwrite_policy is OverwritePolicy.RENAME:
+            target_path = unique_path(target_path)
 
         part_path = target_path.with_name(f"{target_path.name}.mediaforge_part")
         state_path = target_path.with_name(f"{target_path.name}.mediaforge_state")
@@ -393,7 +493,8 @@ class DirectFileDownloader:
         # 3. Determine segmentation
         num_connections = 1
         if (
-            accepts_ranges
+            head_probe_succeeded
+            and accepts_ranges
             and total_size is not None
             and total_size >= MIN_MULTI_CONNECTION_SIZE
         ):
@@ -409,7 +510,8 @@ class DirectFileDownloader:
             num_connections,
         )
 
-        # 4. Execute download (multi-connection or single stream)
+        # 4. Execute download (multi-connection or single stream with automatic curl_cffi TLS fallback)
+        live_meta: dict[str, Any] = {}
         try:
             if num_connections > 1 and total_size is not None:
                 try:
@@ -438,8 +540,9 @@ class DirectFileDownloader:
                             except OSError:
                                 pass
                     num_connections = 1
-                    self._download_single_connection(
+                    live_meta = self._download_single_with_fallback(
                         opener=opener,
+                        cookie_jar=cookie_jar,
                         url=final_url,
                         base_headers=headers,
                         part_path=part_path,
@@ -450,8 +553,9 @@ class DirectFileDownloader:
                         emit=emit,
                     )
             else:
-                self._download_single_connection(
+                live_meta = self._download_single_with_fallback(
                     opener=opener,
+                    cookie_jar=cookie_jar,
                     url=final_url,
                     base_headers=headers,
                     part_path=part_path,
@@ -463,6 +567,45 @@ class DirectFileDownloader:
                 )
 
             token.raise_if_cancelled()
+
+            # Refine final filename from live GET Content-Disposition / Content-Type when HEAD was skipped
+            if not head_probe_succeeded and live_meta:
+                live_headers = live_meta.get("headers") or {}
+                live_cd = str(live_meta.get("content_disposition") or "")
+                live_final_url = str(live_meta.get("final_url") or final_url)
+                resp_headers = live_headers
+                refined_path, _refined_name = _prepare_target_path(
+                    live_cd, live_headers, live_final_url
+                )
+                target_path = refined_path
+
+            # Guard against silently saving an HTML login/error page disguised as a .pdf
+            resp_ct = str(resp_headers.get("content-type") or "").split(";")[0].strip().lower()
+            if (
+                target_path.suffix.casefold() == ".pdf"
+                and resp_ct == "text/html"
+                and part_path.is_file()
+            ):
+                head_bytes = b""
+                try:
+                    with open(part_path, "rb") as chk:
+                        head_bytes = chk.read(512).lstrip().lower()
+                except OSError:
+                    pass
+                if not head_bytes.startswith(b"%pdf-") and (
+                    head_bytes.startswith((b"<!doctype", b"<html", b"<head", b"<script"))
+                    or b"<html" in head_bytes
+                ):
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                    raise DownloaderError(
+                        ErrorCategory.AUTHENTICATION_REQUIRED,
+                        "The server returned a webpage/login page instead of a PDF file. "
+                        "Please sign in or download this PDF directly in your browser.",
+                        technical_details=f"Expected PDF but received Content-Type: {resp_ct}",
+                    )
 
             # Atomic rename from .part to final file and remove state file
             if target_path.exists():
@@ -778,6 +921,150 @@ class DirectFileDownloader:
             except Exception:
                 pass
 
+    def _download_single_with_fallback(
+        self,
+        *,
+        opener: urllib.request.OpenerDirector,
+        cookie_jar: http.cookiejar.CookieJar | None,
+        url: str,
+        base_headers: dict[str, str],
+        part_path: Path,
+        total_size: int | None,
+        accepts_ranges: bool = False,
+        request: DownloadRequest,
+        token: CancellationToken,
+        emit: Any,
+    ) -> dict[str, Any]:
+        """Try stdlib urllib single-stream download, falling back to curl_cffi (Chrome TLS/HTTP2)
+        when servers reject Python urllib (RemoteDisconnected, Cloudflare/WAF 403/404/429, SSL)."""
+        try:
+            return self._download_single_connection(
+                opener=opener,
+                url=url,
+                base_headers=base_headers,
+                part_path=part_path,
+                total_size=total_size,
+                accepts_ranges=accepts_ranges,
+                request=request,
+                token=token,
+                emit=emit,
+            )
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            self.logger.warning(
+                "urllib GET failed for %s (%s); retrying with curl_cffi Chrome impersonation",
+                url,
+                exc,
+            )
+            try:
+                return self._download_with_curl_cffi(
+                    cookie_jar=cookie_jar,
+                    url=url,
+                    base_headers=base_headers,
+                    part_path=part_path,
+                    request=request,
+                    token=token,
+                    emit=emit,
+                )
+            except DownloadCancelled:
+                raise
+            except ImportError:
+                raise exc from None
+            except Exception as cffi_exc:
+                self.logger.warning("curl_cffi fallback also failed for %s: %s", url, cffi_exc)
+                raise cffi_exc from exc
+
+    def _download_with_curl_cffi(
+        self,
+        *,
+        cookie_jar: http.cookiejar.CookieJar | None,
+        url: str,
+        base_headers: dict[str, str],
+        part_path: Path,
+        request: DownloadRequest,
+        token: CancellationToken,
+        emit: Any,
+    ) -> dict[str, Any]:
+        """Stream a file using curl_cffi with Chrome TLS/HTTP2 impersonation and Netscape cookies."""
+        from curl_cffi import requests as cffi_requests  # type: ignore[import-untyped]
+
+        req_headers = dict(base_headers)
+        cookie_hdr = _cookie_header_for_url(cookie_jar, url)
+        if cookie_hdr and "Cookie" not in req_headers and "cookie" not in req_headers:
+            req_headers["Cookie"] = cookie_hdr
+        proxies = {"http": request.options.proxy_url, "https": request.options.proxy_url} if request.options.proxy_url else None
+
+        resp = cffi_requests.get(
+            url,
+            headers=req_headers,
+            proxies=proxies,
+            impersonate="chrome",
+            timeout=request.options.socket_timeout_seconds,
+            allow_redirects=True,
+            stream=True,
+        )
+        try:
+            status_code = int(resp.status_code)
+            if status_code >= 400:
+                raise HTTPError(url, status_code, f"HTTP {status_code}", resp.headers, None)  # type: ignore[arg-type]
+
+            resp_headers_lower = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            cl_str = resp_headers_lower.get("content-length", "")
+            total_size = int(cl_str) if cl_str.isdigit() else None
+            last_progress_time = time.monotonic()
+            downloaded_bytes = 0
+            last_downloaded = 0
+
+            with open(part_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=CHUNK_BUFFER_SIZE):
+                    token.raise_if_cancelled()
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded_bytes += len(chunk)
+                    now = time.monotonic()
+                    delta_time = now - last_progress_time
+                    if (
+                        delta_time >= 0.15
+                        or (total_size and downloaded_bytes == total_size)
+                        or (last_downloaded == 0 and downloaded_bytes > 0)
+                    ):
+                        delta_bytes = downloaded_bytes - last_downloaded
+                        current_speed = delta_bytes / delta_time if delta_time > 0 else 0.0
+                        last_progress_time = now
+                        last_downloaded = downloaded_bytes
+                        pct = (
+                            min(100.0, (downloaded_bytes / total_size) * 100.0)
+                            if total_size
+                            else None
+                        )
+                        rem_bytes = (total_size - downloaded_bytes) if total_size else None
+                        eta = (rem_bytes / current_speed) if (rem_bytes and current_speed > 0) else None
+                        emit(
+                            ProgressEvent(
+                                request_id=request.request_id,
+                                stage=DownloadStage.DOWNLOADING,
+                                downloaded_bytes=downloaded_bytes,
+                                total_bytes=total_size,
+                                speed_bytes_per_second=current_speed,
+                                eta_seconds=eta,
+                                percent=pct,
+                                filename=part_path,
+                                connection_count=1,
+                                transfer_engine="MediaForge Stream (TLS Chrome)",
+                                transfer_protocol="HTTP/2",
+                            )
+                        )
+
+            return {
+                "headers": resp_headers_lower,
+                "content_disposition": resp_headers_lower.get("content-disposition", ""),
+                "final_url": str(getattr(resp, "url", "") or url),
+            }
+        finally:
+            resp.close()
+
     def _download_single_connection(
         self,
         *,
@@ -790,7 +1077,7 @@ class DirectFileDownloader:
         request: DownloadRequest,
         token: CancellationToken,
         emit: Any,
-    ) -> None:
+    ) -> dict[str, Any]:
         """Download a file using a single streaming connection, supporting HTTP Range resume."""
         existing_bytes = 0
         if (
@@ -816,6 +1103,10 @@ class DirectFileDownloader:
         with opener.open(req, timeout=request.options.socket_timeout_seconds) as resp:
             status_code = getattr(resp, "status", None) or getattr(resp, "code", 200)
             resp_headers_lower = {k.lower(): v for k, v in resp.headers.items()} if hasattr(resp, "headers") else {}
+            if total_size is None:
+                cl_hdr = resp_headers_lower.get("content-length", "")
+                if cl_hdr.isdigit():
+                    total_size = int(cl_hdr)
             is_partial = status_code == 206 or "content-range" in resp_headers_lower
 
             if existing_bytes > 0 and is_partial:
@@ -868,6 +1159,11 @@ class DirectFileDownloader:
                                 transfer_protocol="HTTP",
                             )
                         )
+            return {
+                "headers": resp_headers_lower,
+                "content_disposition": resp_headers_lower.get("content-disposition", ""),
+                "final_url": str(getattr(resp, "url", "") or url),
+            }
 
     def _determine_filename(
         self,
@@ -877,12 +1173,17 @@ class DirectFileDownloader:
         final_url: str = "",
     ) -> str:
         """Determine a clean, sanitized output filename."""
+        known_exts = GENERIC_FILE_EXTENSIONS | DIRECT_MEDIA_EXTENSIONS
         if request.display_title:
             title = request.display_title.strip()
-            # If title lacks extension, attempt to append matching extension
-            if "." not in title:
+            existing_ext = title.rsplit(".", 1)[-1].lower() if "." in title else ""
+            if existing_ext not in known_exts:
                 ct = resp_headers.get("content-type", "")
                 ext = extension_for_content_type(ct)
+                if not ext:
+                    cd_name = parse_content_disposition(content_disposition) or ""
+                    if "." in cd_name:
+                        ext = cd_name.rsplit(".", 1)[-1].lower()
                 if ext:
                     title = f"{title}.{ext}"
             return sanitize_filename(title, fallback="download")

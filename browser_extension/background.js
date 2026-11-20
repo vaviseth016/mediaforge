@@ -1074,9 +1074,11 @@ async function extractNetscapeCookies(url) {
     if (!domain) return "";
 
     let cookies = [];
+    // Query by exact URL FIRST so Chrome returns ALL matching cookies including parent-domain
+    // session cookies (e.g. .officeapps.live.com, .live.com, .google.com, .gov.kh)!
     try {
       cookies = await new Promise((resolve) => {
-        chrome.cookies.getAll({ domain: domain }, (result) => {
+        chrome.cookies.getAll({ url: url }, (result) => {
           if (chrome.runtime.lastError) {
             void chrome.runtime.lastError;
             resolve([]);
@@ -1090,7 +1092,7 @@ async function extractNetscapeCookies(url) {
     if (!cookies || cookies.length === 0) {
       try {
         cookies = await new Promise((resolve) => {
-          chrome.cookies.getAll({ url: url }, (result) => {
+          chrome.cookies.getAll({ domain: domain }, (result) => {
             if (chrome.runtime.lastError) {
               void chrome.runtime.lastError;
               resolve([]);
@@ -1372,6 +1374,55 @@ function extractFileExtension(filename, finalUrl, initialUrl, mimeType) {
   return "";
 }
 
+/**
+ * Return true for single-use / WOPI / authenticated in-browser document export endpoints
+ * (e.g. Microsoft Word/Excel/PowerPoint Online request.pdf, Google Docs /export, Gmail/Outlook
+ * attachments) where cancelling the browser's live HTTP stream invalidates the one-time server
+ * token and causes HTTP 404/403 when re-requested externally. Let the browser finish these natively.
+ */
+function shouldBypassBrowserTakeover(downloadItem, finalUrl, initialUrl) {
+  const candidates = [finalUrl, initialUrl].filter(Boolean);
+  for (const raw of candidates) {
+    try {
+      const parsed = new URL(raw);
+      const host = (parsed.hostname || "").toLowerCase();
+      const path = (parsed.pathname || "").toLowerCase();
+      const query = (parsed.search || "").toLowerCase();
+
+      if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+        return true;
+      }
+      if (
+        host.endsWith(".officeapps.live.com") ||
+        host === "officeapps.live.com" ||
+        host.endsWith(".attachments.office.net") ||
+        host === "attachments.office.net" ||
+        host === "mail-attachment.googleusercontent.com" ||
+        host === "mail.google.com" ||
+        host === "outlook.live.com" ||
+        host === "outlook.office.com" ||
+        host === "outlook.office365.com"
+      ) {
+        return true;
+      }
+      if (
+        (host === "docs.google.com" || host.endsWith(".docs.google.com")) &&
+        (path.includes("/export") || query.includes("format=pdf") || query.includes("exportformat="))
+      ) {
+        return true;
+      }
+      if (
+        query.includes("wopisrc=") ||
+        query.includes("downloadpdf") ||
+        path.endsWith("/request.pdf")
+      ) {
+        return true;
+      }
+    } catch (e) {}
+  }
+  return false;
+}
+
 async function buildTakeoverPayload(downloadItem) {
   const initialUrl = downloadItem.url || "";
   const finalUrl = downloadItem.finalUrl || initialUrl;
@@ -1395,6 +1446,11 @@ async function buildTakeoverPayload(downloadItem) {
     reqHeaders["User-Agent"] = navigator.userAgent;
   }
 
+  const fileSize =
+    (typeof downloadItem.fileSize === "number" && downloadItem.fileSize > 0)
+      ? downloadItem.fileSize
+      : ((typeof downloadItem.totalBytes === "number" && downloadItem.totalBytes > 0) ? downloadItem.totalBytes : null);
+
   return {
     action: "download",
     url: targetUrl,
@@ -1402,6 +1458,8 @@ async function buildTakeoverPayload(downloadItem) {
     initial_url: initialUrl,
     title: cleanName || "",
     display_title: cleanName || "",
+    filesize: fileSize,
+    mime: downloadItem.mime || "",
     page_url: downloadItem.referrer || "",
     netscape_cookies: netscape || "",
     request_headers: reqHeaders,
@@ -1465,6 +1523,11 @@ if (typeof chrome !== "undefined" && chrome.downloads && chrome.downloads.onDete
       const targetUrl = finalUrl || initialUrl;
 
       if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
+        suggest();
+        return;
+      }
+
+      if (shouldBypassBrowserTakeover(downloadItem, finalUrl, initialUrl)) {
         suggest();
         return;
       }
@@ -1539,6 +1602,10 @@ if (typeof chrome !== "undefined" && chrome.downloads && chrome.downloads.onDete
       const finalUrl = downloadItem.finalUrl || initialUrl;
       const targetUrl = finalUrl || initialUrl;
       if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
+        return;
+      }
+
+      if (shouldBypassBrowserTakeover(downloadItem, finalUrl, initialUrl)) {
         return;
       }
 

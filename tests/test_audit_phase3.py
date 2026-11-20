@@ -731,3 +731,184 @@ def test_p2_ensure_windows_compatible_audio_converts_opus_mp4_to_aac_live(tmp_pa
     # Second pass sees AAC already present and returns False (zero re-encoding)
     converted_again = ensure_windows_compatible_audio(sample_mp4, ffmpeg_location=tools_dir)
     assert converted_again is False
+
+
+def test_p2_direct_downloader_pdf_head_404_and_httponly_cookie_succeeds(tmp_path: Path) -> None:
+    """Verify DirectFileDownloader handles dynamic PDF servers that return 404 on HEAD,
+    require #HttpOnly_ Netscape cookies, serve PDFs from non-.pdf paths like /download,
+    and preserves .pdf extension even when display_title contains version dots."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mediaforge.downloader.cookies import CookieConfig
+    from mediaforge.downloader.direct_downloader import (
+        DirectFileDownloader,
+        has_generic_file_extension,
+    )
+    from mediaforge.downloader.models import DownloadOptions, DownloadRequest, ResultStatus
+
+    pdf_bytes = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n"
+
+    class _PdfHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_HEAD(self) -> None:
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            cookie_hdr = self.headers.get("Cookie", "")
+            if "session_auth=secret_token_123" not in cookie_hdr:
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", 'attachment; filename="Annual Report 2026.pdf"')
+            self.send_header("Content-Length", str(len(pdf_bytes)))
+            self.end_headers()
+            self.wfile.write(pdf_bytes)
+
+    server = HTTPServer(("127.0.0.1", 0), _PdfHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cookie_file = tmp_path / "cookies.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n"
+            "#HttpOnly_127.0.0.1\tFALSE\t/\tFALSE\t2147483647\tsession_auth\tsecret_token_123\n",
+            encoding="utf-8",
+        )
+        out_dir = tmp_path / "downloads"
+        req = DownloadRequest(
+            url=f"http://127.0.0.1:{port}/detail/1830/download",
+            options=DownloadOptions(
+                output_directory=out_dir,
+                cookies=CookieConfig.from_file(str(cookie_file)),
+            ),
+        )
+        result = DirectFileDownloader().download(req)
+        assert result.status is ResultStatus.COMPLETED, f"Expected COMPLETED, got {result.error}"
+        assert len(result.output_files) == 1
+        saved = result.output_files[0]
+        assert saved.name == "Annual Report 2026.pdf"
+        assert saved.read_bytes() == pdf_bytes
+
+        # Title containing dots (e.g. "MediaForge v0.1.0 Guide") must still receive .pdf extension
+        req_dotted = DownloadRequest(
+            url=f"http://127.0.0.1:{port}/detail/1830/download",
+            options=DownloadOptions(
+                output_directory=out_dir,
+                cookies=CookieConfig.from_file(str(cookie_file)),
+            ),
+            display_title="MediaForge v0.1.0 Guide",
+        )
+        res_dotted = DirectFileDownloader().download(req_dotted)
+        assert res_dotted.status is ResultStatus.COMPLETED
+        assert res_dotted.output_files[0].name == "MediaForge v0.1.0 Guide.pdf"
+        assert has_generic_file_extension("Report.pdf") is True
+        assert has_generic_file_extension("Video.mp4") is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_p2_direct_downloader_rejects_html_login_page_disguised_as_pdf(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mediaforge.downloader.direct_downloader import DirectFileDownloader
+    from mediaforge.downloader.errors import ErrorCategory
+    from mediaforge.downloader.models import DownloadOptions, DownloadRequest, ResultStatus
+
+    html_body = b"<!DOCTYPE html><html><body>Please sign in</body></html>"
+
+    class _LoginHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_HEAD(self) -> None:
+            self.send_response(405)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_body)))
+            self.end_headers()
+            self.wfile.write(html_body)
+
+    server = HTTPServer(("127.0.0.1", 0), _LoginHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        out_dir = tmp_path / "downloads"
+        req = DownloadRequest(
+            url=f"http://127.0.0.1:{port}/protected/report.pdf",
+            options=DownloadOptions(output_directory=out_dir),
+            display_title="report.pdf",
+        )
+        result = DirectFileDownloader().download(req)
+        assert result.status is ResultStatus.FAILED
+        assert result.error is not None
+        assert result.error.category is ErrorCategory.AUTHENTICATION_REQUIRED
+        assert not (out_dir / "report.pdf").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_p2_extension_bypasses_wopi_office_single_use_pdf_takeover() -> None:
+    node_exe = ROOT / "packaging" / "tools" / "node.exe"
+    if not node_exe.is_file():
+        pytest.skip("Bundled node.exe not present in packaging/tools")
+
+    script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const fnMatch = src.match(/function shouldBypassBrowserTakeover\(downloadItem, finalUrl, initialUrl\)[\s\S]*?\n\}/);
+if (!fnMatch) throw new Error('Could not extract shouldBypassBrowserTakeover');
+eval(fnMatch[0]);
+
+function assertEq(label, actual, expected) {
+  if (actual !== expected) throw new Error(`[${label}] Expected ${expected}, got ${actual}`);
+}
+
+assertEq(
+  'Word Online WOPI PDF',
+  shouldBypassBrowserTakeover({}, 'https://word-edit.officeapps.live.com/we/WordViewer/request.pdf?WOPIsrc=abc&type=downloadpdfwithoutcomments&rndm=123', ''),
+  true
+);
+assertEq(
+  'Google Docs PDF export',
+  shouldBypassBrowserTakeover({}, 'https://docs.google.com/document/d/abc123/export?format=pdf', ''),
+  true
+);
+assertEq(
+  'Gmail attachment',
+  shouldBypassBrowserTakeover({}, 'https://mail-attachment.googleusercontent.com/attachment/u/0/?view=att', ''),
+  true
+);
+assertEq(
+  'Normal direct PDF',
+  shouldBypassBrowserTakeover({}, 'https://example.org/docs/manual.pdf', ''),
+  false
+);
+assertEq(
+  'Library PDF download',
+  shouldBypassBrowserTakeover({}, 'https://library.ncdd.gov.kh/detail/1830/download', ''),
+  false
+);
+console.log('OK');
+"""
+    completed = subprocess.run(
+        [str(node_exe), "-e", script, str(EXT_DIR / "background.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, f"Node test failed: {completed.stderr}\n{completed.stdout}"
+    assert "OK" in completed.stdout
