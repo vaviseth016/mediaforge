@@ -71,6 +71,36 @@ def build_portable() -> None:
         shutil.copytree(ext_src, ext_dst, ignore=shutil.ignore_patterns(".git*", "__pycache__"))
         print("  Copied browser_extension to distribution")
 
+    guide_path = APP_DIR / "SETUP_GUIDE.txt"
+    guide_path.write_text(
+        (
+            "============================================================\n"
+            "  MediaForge Downloader — Fresh PC Setup Guide (Windows x64)\n"
+            "============================================================\n\n"
+            "[KHMER / ភាសាខ្មែរ]\n"
+            "1. ដំឡើង / បើកកម្មវិធី៖\n"
+            "   - ប្រើ Setup (.exe): ចុចពីរដងលើ MediaForge-0.1.0-Setup.exe រួចចុច Next -> Install។\n"
+            "   - ប្រើ Portable (.zip): ពន្លា ZIP រួចចុចពីរដងលើ MediaForge.exe ប្រើបានភ្លាម!\n"
+            "   - មិនចាំបាច់ដំឡើង Python, FFmpeg, aria2c ឬ Node.js បន្ថែមទេ (មានភ្ជាប់ស្រាប់ទាំងអស់)។\n"
+            "   - គ្មាន Cookie ឬទិន្នន័យផ្ទាល់ខ្លួនរបស់អ្នកផ្សេងឡើយ (100% ស្អាត)។\n\n"
+            "2. ដំឡើង Browser Extension (v1.2.1):\n"
+            "   - Chrome / Brave / Edge / Opera / Vivaldi:\n"
+            "     បើក chrome://extensions (ឬ brave://extensions, edge://extensions)\n"
+            "     -> បើក Developer mode -> ចុច Load unpacked -> រើស folder 'browser_extension'\n"
+            "   - Firefox / Zen / Waterfox:\n"
+            "     បើក about:debugging#/runtime/this-firefox\n"
+            "     -> ចុច Load Temporary Add-on -> រើស 'browser_extension\\firefox\\manifest.json'\n\n"
+            "[ENGLISH]\n"
+            "1. Launch MediaForge.exe directly (self-contained: Python, FFmpeg, FFprobe,\n"
+            "   aria2c, Node.js, VC++ runtimes, and Khmer fonts are all bundled).\n"
+            "2. Install Browser Extension from the 'browser_extension' folder\n"
+            "   (use 'browser_extension\\firefox' for Firefox).\n"
+            "3. Zero user cookies, history, or credentials are included in this release.\n"
+        ),
+        encoding="utf-8",
+    )
+    print("  Created SETUP_GUIDE.txt in distribution")
+
     print("\n=== Step 4: Verifying Portable Directory Contents ===")
     if not (APP_DIR / "MediaForge.exe").exists():
         raise RuntimeError(f"Build failed: {APP_DIR / 'MediaForge.exe'} not found!")

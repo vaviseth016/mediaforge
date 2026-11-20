@@ -25,11 +25,11 @@ DisableProgramGroupPage=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 ; Main MediaForge application files (already contains single canonical tools/ and browser_extension/)
-Source: "..\dist\MediaForge\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\MediaForge\*"; DestDir: "{app}"; Excludes: "*.db,*.sqlite,*.sqlite3,*.dpapi,*cookies*.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Application icons (explicitly placed in root)
 Source: "..\src\mediaforge\resources\mediaforge.ico"; DestDir: "{app}"; Flags: ignoreversion
