@@ -1053,11 +1053,13 @@ def show_type_filter_popup(
 
     menu = QMenu(parent)
     container = QWidget(menu)
+    container.setStyleSheet("background: transparent;")
     layout = QVBoxLayout(container)
     layout.setContentsMargins(4, 4, 4, 4)
     layout.setSpacing(4)
 
     list_widget = QListWidget(container)
+    list_widget.setObjectName("FilterPopupList")
     list_widget.setFrameShape(QFrame.Shape.NoFrame)
     list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     list_widget.setSelectionMode(QListWidget.SelectionMode.NoSelection)

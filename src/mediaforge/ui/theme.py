@@ -19,9 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +380,30 @@ def resolve_theme(preference: str, app: QApplication) -> tuple[str, ThemeColors]
     return normalized, resolved
 
 
+class _DialogThemeEventFilter(QObject):
+    """Automatically sync native Windows dark/light titlebars whenever any QDialog/QMessageBox shows."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(watched, QDialog):
+            try:
+                from mediaforge.ui.backdrop import apply_window_titlebar_theme
+
+                app = QApplication.instance()
+                resolved = str((app.property("resolvedTheme") if app else "") or "light").lower()
+                apply_window_titlebar_theme(watched, dark=resolved in ("dark", "windows_dark"))
+            except Exception:
+                pass
+        return False
+
+
+def _ensure_dialog_theme_filter(app: QApplication) -> None:
+    if getattr(app, "_mediaforge_dialog_theme_filter", None) is not None:
+        return
+    flt = _DialogThemeEventFilter(app)
+    app.installEventFilter(flt)
+    app._mediaforge_dialog_theme_filter = flt  # type: ignore[attr-defined]
+
+
 def apply_theme(app: QApplication, preference: str) -> str:
     """Apply a complete palette and style sheet globally; return the resolved theme name."""
 
@@ -411,20 +435,22 @@ def apply_theme(app: QApplication, preference: str) -> str:
 
     # ── Post-apply hooks ────────────────────────────────────────────────────
     try:
-        from mediaforge.ui.backdrop import enable_mica_backdrop
+        from mediaforge.ui.backdrop import apply_window_titlebar_theme, enable_mica_backdrop
         from mediaforge.ui.icons import clear_icon_cache
 
+        _ensure_dialog_theme_filter(app)
         clear_icon_cache()
         is_dark = resolved_name in ("dark", "windows_dark")
-        from PySide6.QtWidgets import QDialog
         for widget in app.topLevelWidgets():
             if hasattr(widget, "refresh_icons"):
                 widget.refresh_icons()
-            if (
-                widget.isWindow()
-                and not isinstance(widget, QDialog)
-                and not bool(widget.windowFlags() & Qt.WindowType.FramelessWindowHint)
-            ):
+            if not widget.isWindow():
+                continue
+            if bool(widget.windowFlags() & Qt.WindowType.FramelessWindowHint):
+                continue
+            if isinstance(widget, QDialog):
+                apply_window_titlebar_theme(widget, dark=is_dark)
+            else:
                 enable_mica_backdrop(widget, dark=is_dark)
     except Exception:
         pass
@@ -466,7 +492,6 @@ def _style_sheet(c: ThemeColors, primary_font: str, theme_name: str = "") -> str
     menu_radius = "8px"
     btn_radius = "4px" if not is_win else "6px"
     input_radius = "4px" if not is_win else "6px"
-    shadow_card = c.shadow_sm if is_win else "none"
 
     icon_candidates = [
         (Path(sys._MEIPASS) / "mediaforge" / "resources" / "icons")
@@ -1081,8 +1106,8 @@ def _style_sheet(c: ThemeColors, primary_font: str, theme_name: str = "") -> str
         color: {c.muted};
     }}
 
-    /* ── Dialogs ──────────────────────────────────────────────────────── */
-    QDialog, QDialog#ContentDialog, QWizard {{
+    /* ── Dialogs & Popups ─────────────────────────────────────────────── */
+    QDialog, QDialog#ContentDialog, QWizard, QWizardPage, QMessageBox {{
         background-color: {c.surface_elevated};
         color: {c.text};
     }}
@@ -1090,13 +1115,42 @@ def _style_sheet(c: ThemeColors, primary_font: str, theme_name: str = "") -> str
         border: 1px solid {c.border};
         border-radius: {card_radius};
     }}
-    QDialog QLabel, QWizard QLabel {{
+    QDialog QLabel, QWizard QLabel, QMessageBox QLabel {{
         color: {c.text};
+    }}
+    QDialog QLabel#Muted, QDialog QLabel[muted="true"], QWizard QLabel#Muted {{
+        color: {c.muted};
+        font-size: 12px;
     }}
     QDialog QLineEdit, QWizard QLineEdit {{
         background-color: {c.surface};
         color: {c.text};
         border: 1px solid {c.border};
+    }}
+    QListWidget {{
+        background-color: {c.surface};
+        color: {c.text};
+        border: 1px solid {c.border};
+        border-radius: 6px;
+        padding: 3px;
+        outline: none;
+    }}
+    QListWidget::item {{
+        padding: 4px 8px;
+        border-radius: 4px;
+        color: {c.text};
+    }}
+    QListWidget::item:hover {{
+        background: {c.table_row_hover};
+    }}
+    QListWidget::item:selected {{
+        background: {c.accent};
+        color: {c.accent_text};
+    }}
+    QMenu QListWidget, QListWidget#FilterPopupList {{
+        background: transparent;
+        border: none;
+        padding: 2px;
     }}
     QDialogButtonBox QPushButton {{
         min-width: 90px;

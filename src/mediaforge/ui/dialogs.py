@@ -372,6 +372,7 @@ class DownloadConfirmDialog(FluentContentDialog):
 
         clean_filename = sanitize_filename(filename, fallback="download")
         category_name, icon_name = self._detect_category(clean_filename, url)
+        self._current_icon_name = icon_name
         initial_target_dir = self.resolve_category_directory(
             self._default_directory,
             clean_filename,
@@ -416,12 +417,12 @@ class DownloadConfirmDialog(FluentContentDialog):
         save_layout.setContentsMargins(0, 0, 0, 0)
         save_layout.setSpacing(8)
         self.folder_edit = QLineEdit(str(initial_target_dir))
-        browse_btn = QPushButton(tr("Browse…"))
-        browse_btn.setIcon(get_sf_icon("folder", size=14))
-        browse_btn.setIconSize(QSize(14, 14))
-        browse_btn.clicked.connect(self._choose_folder)
+        self.browse_btn = QPushButton(tr("Browse…"))
+        self.browse_btn.setIcon(get_sf_icon("folder", size=14))
+        self.browse_btn.setIconSize(QSize(14, 14))
+        self.browse_btn.clicked.connect(self._choose_folder)
         save_layout.addWidget(self.folder_edit, 1)
-        save_layout.addWidget(browse_btn)
+        save_layout.addWidget(self.browse_btn)
         form.addRow(tr("Save To:"), save_widget)
 
         # Optional Checksum row (SHA-256 / MD5)
@@ -492,6 +493,7 @@ class DownloadConfirmDialog(FluentContentDialog):
 
     def _on_filename_changed(self, text: str) -> None:
         cat_name, icon_name = self._detect_category(text, self._url)
+        self._current_icon_name = icon_name
         self.cat_label.setText(cat_name)
         self.cat_icon.setPixmap(get_sf_icon(icon_name, size=16).pixmap(16, 16))
         if self._category_routing_enabled and not self._user_customized_folder:
@@ -506,6 +508,14 @@ class DownloadConfirmDialog(FluentContentDialog):
                     enabled=True,
                 )
                 self.folder_edit.setText(str(new_dir))
+
+    def refresh_icons(self) -> None:
+        """Re-tint category and button icons when the application theme changes live."""
+        self.cat_icon.setPixmap(get_sf_icon(self._current_icon_name, size=16).pixmap(16, 16))
+        self.browse_btn.setIcon(get_sf_icon("folder", size=14))
+        self.start_btn.setIcon(get_sf_icon("play", size=14, on_accent=True))
+        self.later_btn.setIcon(get_sf_icon("queue", size=14))
+        self.cancel_btn.setIcon(get_sf_icon("cancel", size=14))
 
     def _on_start(self) -> None:
         self._action = "start"

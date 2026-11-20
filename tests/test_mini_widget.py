@@ -343,3 +343,62 @@ def test_mini_widget_applies_all_four_themes_cleanly(qt_app: QApplication) -> No
             assert "MiniCard" in widget.styleSheet()
     finally:
         apply_theme(qt_app, "light")
+
+
+@pytest.mark.ui
+def test_all_desktop_popups_sync_titlebar_and_theme_rules(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    from PySide6.QtWidgets import QDialog
+
+    from mediaforge.ui.theme import DARK, LIGHT, WINDOWS_DARK, WINDOWS_LIGHT, _style_sheet
+
+    # 1. All 4 theme stylesheets define consistent dialog, muted subtitle, wizard, listbox, and messagebox rules
+    for mode, palette in (
+        ("light", LIGHT),
+        ("dark", DARK),
+        ("windows_light", WINDOWS_LIGHT),
+        ("windows_dark", WINDOWS_DARK),
+    ):
+        css = _style_sheet(palette, "Segoe UI Variable Text", mode)
+        assert "QWizardPage, QMessageBox" in css
+        assert "QDialog QLabel#Muted" in css
+        assert f"color: {palette.muted};" in css
+        assert "QListWidget {" in css
+        assert "QMenu QListWidget, QListWidget#FilterPopupList" in css
+
+    # 2. Showing any QDialog / DownloadConfirmDialog automatically syncs native Windows titlebar theme
+    calls: list[tuple[object, bool | None]] = []
+    try:
+        with patch(
+            "mediaforge.ui.backdrop.apply_window_titlebar_theme",
+            side_effect=lambda win, dark=None: calls.append((win, dark)) or True,
+        ):
+            apply_theme(qt_app, "windows_dark")
+            calls.clear()
+
+            plain_dlg = QDialog()
+            plain_dlg.show()
+            qt_app.processEvents()
+            assert any(win is plain_dlg and dark is True for win, dark in calls)
+            plain_dlg.close()
+
+            with patch.object(DownloadConfirmDialog, "_probe_size_async"):
+                confirm = DownloadConfirmDialog(
+                    url="https://example.com/movie.mp4",
+                    filename="movie.mp4",
+                    default_directory=tmp_path,
+                    filesize=2048,
+                )
+                confirm.show()
+                qt_app.processEvents()
+                assert any(win is confirm and dark is True for win, dark in calls)
+
+                # Live theme switch while dialog is open refreshes icons & titlebar
+                calls.clear()
+                apply_theme(qt_app, "light")
+                assert any(win is confirm and dark is False for win, dark in calls)
+                assert not confirm.start_btn.icon().isNull()
+                confirm.close()
+    finally:
+        apply_theme(qt_app, "light")
