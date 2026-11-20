@@ -120,6 +120,7 @@ class _UiBridge(QObject):
     app_update_install_finished = Signal(object)
     notification_requested = Signal(str, str, bool)
     post_queue_action_requested = Signal(str)
+    cookie_health_changed = Signal()
 
 
 class _ProgressPublicationThrottle:
@@ -232,7 +233,9 @@ class ApplicationController(QObject):
         self._refresh_all_views()
         self._sync_download_workers(self._max_concurrent_downloads)
         self.browser_bridge = BrowserBridgeServer(self)
-        self.browser_bridge.download_requested.connect(self._handle_browser_download)
+        self.browser_bridge.download_requested.connect(
+            self._handle_browser_download, Qt.ConnectionType.QueuedConnection
+        )
         self.browser_bridge.server_started.connect(self._on_bridge_started)
         self.browser_bridge.server_stopped.connect(self._on_bridge_stopped)
         bridge_started = self.browser_bridge.start()
@@ -301,10 +304,36 @@ class ApplicationController(QObject):
             pass
 
         # Let the first window paint before loading every extractor and probing tools.
+        if not os.environ.get("MEDIAFORGE_SMOKE_TEST"):
+            QTimer.singleShot(1800, self._prewarm_confirm_dialog)
         QTimer.singleShot(900, self.refresh_extractors)
         QTimer.singleShot(1400, self.refresh_diagnostics)
         if getattr(settings, "auto_update_engine", False) and not os.environ.get("MEDIAFORGE_SMOKE_TEST"):
             QTimer.singleShot(8000, self._maybe_auto_update_engines)
+
+    def _prewarm_confirm_dialog(self) -> None:
+        """Pre-warm DownloadConfirmDialog QSS/DirectWrite layout & icon cache off the click path.
+
+        Constructing the very first themed DownloadConfirmDialog warms Qt6's global stylesheet
+        selector and font-fallback caches (~2.5-3.5s cold vs ~20ms warm). Doing this once in
+        the background after startup makes the very first YouTube Download click instant.
+        """
+        if self._stop.is_set():
+            return
+        try:
+            from mediaforge.ui.dialogs import DownloadConfirmDialog
+
+            warm = DownloadConfirmDialog(
+                url="https://www.youtube.com/watch?v=prewarm",
+                filename="Prewarm វីដេអូ.mp4",
+                default_directory=Path(self.settings.download_directory),
+                filesize=1,
+                parent=None,
+                category_routing_enabled=False,
+            )
+            warm.deleteLater()
+        except Exception as exc:
+            self.logger.debug("Confirm dialog prewarm skipped: %s", exc)
 
     def _apply_debug_logging(self, enabled: bool) -> None:
         level = logging.DEBUG if enabled else logging.INFO
@@ -450,6 +479,7 @@ class ApplicationController(QObject):
         self.bridge.app_update_install_finished.connect(self._on_app_update_install_finished)
         self.bridge.notification_requested.connect(self.notify)
         self.bridge.post_queue_action_requested.connect(self._execute_post_queue_action)
+        self.bridge.cookie_health_changed.connect(self._refresh_cookie_health_badge)
 
     def _reconcile_terminal_jobs_with_history(self) -> None:
         if not hasattr(self.database, "list_jobs") or not hasattr(self.database, "list_history"):
@@ -2304,26 +2334,51 @@ class ApplicationController(QObject):
             self.logger.debug("Could not register dynamic headers: %s", exc)
 
         netscape_cookies = payload.get("netscape_cookies")
+        cookie_sync_done: threading.Event | None = None
         if netscape_cookies and isinstance(netscape_cookies, str) and len(netscape_cookies) > 20:
-            try:
-                session_cookie_file = self.paths.authentication_dir / "browser_session_cookies.txt"
-                merged = merge_netscape_cookies(session_cookie_file, netscape_cookies)
-                if merged == 0:
-                    session_cookie_file.parent.mkdir(parents=True, exist_ok=True)
-                    session_cookie_file.write_text(netscape_cookies, encoding="utf-8")
-                    with suppress(OSError):
-                        restrict_cookie_file_permissions(session_cookie_file)
-                    save_protected_cookie_vault(session_cookie_file, netscape_cookies)
-                self._session_cookies_file = str(session_cookie_file)
-                self._refresh_cookie_health_badge()
-            except Exception as exc:
-                self.logger.debug("Could not cache browser session cookies: %s", exc)
+            session_cookie_file = self.paths.authentication_dir / "browser_session_cookies.txt"
+            self._session_cookies_file = str(session_cookie_file)
+            cookie_sync_done = threading.Event()
+            bridge_obj = getattr(self, "bridge", None)
+            logger_obj = getattr(self, "logger", None)
+
+            def _persist_cookies_bg(
+                cookie_path: Path = session_cookie_file,
+                raw_cookies: str = netscape_cookies,
+                done_event: threading.Event = cookie_sync_done,
+            ) -> None:
+                try:
+                    merged = merge_netscape_cookies(cookie_path, raw_cookies)
+                    if merged == 0:
+                        cookie_path.parent.mkdir(parents=True, exist_ok=True)
+                        cookie_path.write_text(raw_cookies, encoding="utf-8")
+                        with suppress(OSError):
+                            restrict_cookie_file_permissions(cookie_path)
+                        save_protected_cookie_vault(cookie_path, raw_cookies)
+                    if bridge_obj is not None and hasattr(bridge_obj, "cookie_health_changed"):
+                        bridge_obj.cookie_health_changed.emit()
+                except Exception as exc:
+                    if logger_obj is not None:
+                        logger_obj.debug("Could not cache browser session cookies: %s", exc)
+                finally:
+                    done_event.set()
+
+            threading.Thread(
+                target=_persist_cookies_bg,
+                name="mediaforge-cookie-sync",
+                daemon=True,
+            ).start()
 
         action = str(payload.get("action") or "download")
         auto_start = bool(payload.get("auto_start", False))
-        is_background = self.window.isHidden()
+        is_hidden = bool(self.window.isHidden())
+        is_minimized = bool(getattr(self.window, "isMinimized", lambda: False)())
+        is_background = is_hidden or is_minimized
+        is_window_active = bool(getattr(self.window, "isActiveWindow", lambda: not is_background)())
 
         if action == "analyze" or not auto_start:
+            if cookie_sync_done is not None:
+                cookie_sync_done.wait(timeout=1.5)
             if not self.window.isVisible():
                 self.window.showNormal()
             self.window.raise_()
@@ -2336,7 +2391,8 @@ class ApplicationController(QObject):
         else:
             skip_confirm_active = time.monotonic() < getattr(self, "_confirm_bypass_until", 0.0)
             if getattr(self.settings, "confirm_downloads", True) and not skip_confirm_active:
-                if not is_background:
+                needs_topmost = is_background or not is_window_active
+                if not is_background and is_window_active:
                     self.window.raise_()
                     self.window.activateWindow()
 
@@ -2356,17 +2412,19 @@ class ApplicationController(QObject):
                     filename=initial_title,
                     default_directory=Path(self.settings.download_directory),
                     filesize=payload.get("filesize") or payload.get("content_length"),
-                    parent=None if is_background else self.window,
+                    parent=None if needs_topmost else self.window,
                     category_routing_enabled=getattr(self.settings, "category_routing_enabled", True),
                 )
-                if is_background:
+                if needs_topmost:
                     dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
                 dialog.show()
                 dialog.raise_()
                 dialog.activateWindow()
                 try:
                     import ctypes
-                    ctypes.windll.user32.SetForegroundWindow(int(dialog.winId()))
+                    hwnd = int(dialog.winId())
+                    ctypes.windll.user32.BringWindowToTop(hwnd)
+                    ctypes.windll.user32.SetForegroundWindow(hwnd)
                 except Exception:
                     pass
 
@@ -2376,6 +2434,9 @@ class ApplicationController(QObject):
                     if not is_background:
                         self.window.set_status(tr("Download cancelled"), 3000)
                     return
+
+                if cookie_sync_done is not None:
+                    cookie_sync_done.wait(timeout=1.5)
 
                 if dialog.action == "start" and dialog.auto_accept_batch_minutes > 0:
                     self._confirm_bypass_until = (
@@ -2443,6 +2504,8 @@ class ApplicationController(QObject):
                         self.notify(tr("Added to Queue (Paused)"), chosen_title, is_error=False)
                 return
 
+            if cookie_sync_done is not None:
+                cookie_sync_done.wait(timeout=1.5)
             payload_copy = dict(payload)
             title = str(payload_copy.get("title") or payload_copy.get("display_title") or url)
             if getattr(self.settings, "category_routing_enabled", True) and not payload_copy.get(

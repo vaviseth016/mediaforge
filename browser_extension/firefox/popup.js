@@ -138,10 +138,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     updateTabHero();
 
     safeSendTabMessage(activeTab.id, { action: "GET_PAGE_VIDEOS" }, (vResp) => {
+      let pageFormats = [];
       if (vResp && Array.isArray(vResp.videos)) {
         pageVideos = vResp.videos;
         activeVideoUrl = vResp.activeUrl || "";
         activeVideoTitle = vResp.activeTitle || "";
+        if (Array.isArray(vResp.formats) && vResp.formats.length > 0) {
+          pageFormats = vResp.formats;
+        }
         if (heroTitle && activeVideoTitle) {
           heroTitle.textContent = activeVideoTitle;
         }
@@ -153,6 +157,14 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       const targetVideoUrl = activeVideoUrl || cleanMediaUrl(activeTab.url);
       const preferPlatformFormats = isSupportedPlatformUrl(activeTab.url) || isSupportedPlatformUrl(targetVideoUrl);
+
+      // 0ms fast-path: if content.js already extracted YouTube's full in-page format ladder,
+      // render immediately without waiting 3-10s for backend yt-dlp extraction!
+      if (preferPlatformFormats && pageFormats.length > 0) {
+        detectedFormats = pageFormats;
+        renderFormats();
+        return;
+      }
 
       safeSendMessage({ action: "GET_TAB_MEDIA", tabId: activeTab.id }, (resp) => {
         detectedStreams = (resp && Array.isArray(resp.media)) ? resp.media : [];
@@ -246,6 +258,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             quality_label: item.label,
             format_id: item.format_id || null,
             container: item.ext || "mp4",
+            filesize: item.filesize > 0 ? item.filesize : null,
             auto_start: true,
             allow_playlist: false,
             action: "download",

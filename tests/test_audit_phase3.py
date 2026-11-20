@@ -912,3 +912,155 @@ console.log('OK');
     )
     assert completed.returncode == 0, f"Node test failed: {completed.stderr}\n{completed.stdout}"
     assert "OK" in completed.stdout
+
+
+def test_p2_merge_netscape_cookies_skips_redundant_writes_when_unchanged(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from mediaforge.downloader import cookies as cookies_mod
+
+    cookie_file = tmp_path / "browser_session_cookies.txt"
+    sample = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tVISITOR_INFO1_LIVE\tabc123\n"
+        "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tHSID\txyz789\n"
+    )
+    assert cookies_mod.merge_netscape_cookies(cookie_file, sample) == 2
+
+    with (
+        patch.object(cookies_mod, "restrict_cookie_file_permissions") as mock_acl,
+        patch.object(cookies_mod, "save_protected_cookie_vault") as mock_vault,
+    ):
+        assert cookies_mod.merge_netscape_cookies(cookie_file, sample) == 2
+        mock_acl.assert_not_called()
+        mock_vault.assert_not_called()
+
+
+@pytest.mark.ui
+def test_p2_confirm_dialog_skips_http_size_probe_for_youtube_html_pages(
+    qt_app: object, tmp_path: Path
+) -> None:
+    from unittest.mock import patch
+    from mediaforge.ui.dialogs import DownloadConfirmDialog
+
+    with patch("mediaforge.downloader.content_types.probe_url_content_type") as mock_probe:
+        dlg = DownloadConfirmDialog(
+            url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            filename="Sample Video",
+            default_directory=tmp_path,
+            filesize=None,
+            category_routing_enabled=False,
+        )
+        dlg.close()
+        mock_probe.assert_not_called()
+
+
+@pytest.mark.ui
+def test_p2_browser_download_opens_confirm_dialog_without_blocking_on_cookie_merge(
+    qt_app: object, tmp_path: Path
+) -> None:
+    import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from mediaforge.core.config import Settings
+    from mediaforge.ui.controller import ApplicationController
+
+    release_cookie_merge = threading.Event()
+    dialog_opened_at: list[float] = []
+
+    def slow_merge(*_args: object, **_kwargs: object) -> int:
+        release_cookie_merge.wait(timeout=2.0)
+        return 2
+
+    class _InstantCancelDialog:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.kwargs = kwargs
+            self.flags = 0
+            self.action = "cancel"
+            self.file_name = "Video"
+            self.target_directory = tmp_path
+            self.auto_accept_batch_minutes = 0
+            dialog_opened_at.append(time.perf_counter())
+
+        def windowFlags(self) -> int:
+            return self.flags
+
+        def setWindowFlags(self, flags: int) -> None:
+            self.flags = flags
+
+        def show(self) -> None:
+            pass
+
+        def raise_(self) -> None:
+            pass
+
+        def activateWindow(self) -> None:
+            pass
+
+        def winId(self) -> int:
+            return 0
+
+        def exec(self) -> int:
+            return 0
+
+    dummy = SimpleNamespace(
+        settings=Settings(download_directory=str(tmp_path), confirm_downloads=True),
+        paths=SimpleNamespace(authentication_dir=tmp_path),
+        window=MagicMock(
+            isHidden=MagicMock(return_value=False),
+            isMinimized=MagicMock(return_value=False),
+            isActiveWindow=MagicMock(return_value=False),
+        ),
+        queue=MagicMock(),
+        notify=MagicMock(),
+        logger=MagicMock(),
+        _confirm_bypass_until=0.0,
+    )
+
+    sample_cookies = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tVISITOR_INFO1_LIVE\tabc123\n"
+    )
+    t0 = time.perf_counter()
+    try:
+        with (
+            patch("mediaforge.ui.controller.merge_netscape_cookies", side_effect=slow_merge),
+            patch("mediaforge.ui.dialogs.DownloadConfirmDialog", _InstantCancelDialog),
+        ):
+            ApplicationController._handle_browser_download(
+                dummy,  # type: ignore[arg-type]
+                {
+                    "action": "download",
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "title": "Fast Confirm Test",
+                    "auto_start": True,
+                    "netscape_cookies": sample_cookies,
+                },
+            )
+    finally:
+        release_cookie_merge.set()
+
+    assert len(dialog_opened_at) == 1
+    assert (dialog_opened_at[0] - t0) < 0.5, "Confirm dialog blocked on background cookie merge!"
+
+
+def test_p2_extension_v125_passes_filesize_and_uses_instant_popup_formats() -> None:
+    content_js = (EXT_DIR / "content.js").read_text(encoding="utf-8")
+    popup_js = (EXT_DIR / "popup.js").read_text(encoding="utf-8")
+    bg_js = (EXT_DIR / "background.js").read_text(encoding="utf-8")
+
+    assert "formats: detectedFormats" in content_js
+    assert "filesize: filesize > 0 ? filesize : null" in content_js
+    assert "preferPlatformFormats && pageFormats.length > 0" in popup_js
+    assert "filesize: item.filesize > 0 ? item.filesize : null" in popup_js
+    assert "new AbortController()" in bg_js
+    assert "initWebSocketBridge(currentWsPort)" in bg_js
+    assert (EXT_DIR / "content.js").read_text(encoding="utf-8") == (
+        EXT_DIR / "firefox" / "content.js"
+    ).read_text(encoding="utf-8")
+    assert (EXT_DIR / "popup.js").read_text(encoding="utf-8") == (
+        EXT_DIR / "firefox" / "popup.js"
+    ).read_text(encoding="utf-8")
+    assert (EXT_DIR / "background.js").read_text(encoding="utf-8") == (
+        EXT_DIR / "firefox" / "background.js"
+    ).read_text(encoding="utf-8")

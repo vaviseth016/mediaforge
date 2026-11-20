@@ -578,7 +578,32 @@ class DownloadConfirmDialog(FluentContentDialog):
             p = self._default_directory
         return p
 
+    _HTML_PLATFORM_HOSTS = (
+        "youtube.com",
+        "youtu.be",
+        "tiktok.com",
+        "facebook.com",
+        "fb.watch",
+        "instagram.com",
+        "x.com",
+        "twitter.com",
+        "vimeo.com",
+        "twitch.tv",
+        "bilibili.com",
+        "reddit.com",
+        "dailymotion.com",
+    )
+
     def _probe_size_async(self, url: str) -> None:
+        from urllib.parse import urlsplit
+
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+            if any(host == d or host.endswith("." + d) for d in self._HTML_PLATFORM_HOSTS):
+                return
+        except Exception:
+            pass
+
         import threading
         from mediaforge.downloader.content_types import probe_url_content_type
 

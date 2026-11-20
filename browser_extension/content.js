@@ -1280,9 +1280,16 @@
       if (message.action === "GET_PAGE_VIDEOS") {
         scanForMediaElements();
         const videos = collectPageVideos();
+        if (detectedFormats.length === 0) {
+          const domFormats = extractYouTubeFormatsFromDOM();
+          if (domFormats && domFormats.length > 0) {
+            detectedFormats = domFormats;
+          }
+        }
         sendResponse({
           success: true,
           videos: videos,
+          formats: detectedFormats,
           activeUrl: cleanMediaUrl(resolveVideoPermalink(activeVideoElement), false),
           activeTitle: getCleanTitle(activeVideoElement),
         });
@@ -2221,7 +2228,9 @@
                 f.quality,
                 f.label,
                 f.ext || "best",
-                f.format_id || null
+                f.format_id || null,
+                "",
+                f.filesize || 0
               );
             }
           });
@@ -2583,7 +2592,8 @@
       topContainer = detectedFormats[0].ext;
     }
     const topFormatId = detectedFormats.length > 0 ? detectedFormats[0].format_id : null;
-    sendStreamPayload(targetUrl, autoStart, allowPlaylist, topQuality, topLabel, topContainer, topFormatId);
+    const topFilesize = detectedFormats.length > 0 ? (detectedFormats[0].filesize || 0) : 0;
+    sendStreamPayload(targetUrl, autoStart, allowPlaylist, topQuality, topLabel, topContainer, topFormatId, "", topFilesize);
   }
 
   /**
@@ -2597,7 +2607,8 @@
     qualityLabel = "",
     container = "best",
     formatId = null,
-    overrideTitle = ""
+    overrideTitle = "",
+    filesize = 0
   ) {
     const cleanUrl = cleanMediaUrl(url, allowPlaylist);
     const cleanTitle = overrideTitle || getCleanTitle(activeVideoElement);
@@ -2614,6 +2625,7 @@
       quality_label: qualityLabel || "",
       format_id: formatId || null,
       container: container || "best",
+      filesize: filesize > 0 ? filesize : null,
       mode: isAudio ? "audio" : "video",
       action: autoStart ? "download" : "analyze",
       skip_archive: false,

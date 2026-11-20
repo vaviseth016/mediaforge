@@ -579,7 +579,15 @@ def merge_netscape_cookies(cookie_file: str | Path, new_cookies_text: str) -> in
             if vault_text:
                 existing = _parse_netscape_records(vault_text)
 
-        existing.update(incoming)
+        merged = dict(existing)
+        merged.update(incoming)
+        vault_path = target.with_name(f"{target.name}.dpapi")
+        if merged == existing and target.is_file() and vault_path.is_file():
+            # Fast-path no-op: cookies on disk and in the DPAPI vault are already identical.
+            # Avoids rewriting files and spawning 2x icacls.exe on repeated download clicks.
+            return len(existing)
+
+        existing = merged
         target.parent.mkdir(parents=True, exist_ok=True)
         header = "# Netscape HTTP Cookie File\n# https://curl.se/docs/http-cookies.html\n"
         body = "\n".join(existing.values()) + "\n"

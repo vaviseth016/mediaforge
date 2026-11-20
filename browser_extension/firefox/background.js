@@ -959,6 +959,8 @@ async function sendToMediaForge(payload) {
   // 2. Fall back to HTTP POST if WebSocket is disconnected or connecting
   const endpoint = payload && payload.action === "focus" ? "/api/focus" : "/api/download";
   for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 1500);
     try {
       const resp = await fetch(`http://127.0.0.1:${currentHttpPort}${endpoint}`, {
         method: "POST",
@@ -966,9 +968,14 @@ async function sendToMediaForge(payload) {
           "Content-Type": "application/json",
           "X-MediaForge-Client": detectBrowserClientName()
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller.signal
       });
       if (resp.ok) {
+        // Re-establish 0ms WebSocket bridge in background after MV3 SW wake-up
+        if (!bridgeWsConnected) {
+          initWebSocketBridge(currentWsPort);
+        }
         return await resp.json();
       }
       return { success: false, error: `HTTP ${resp.status}` };
@@ -977,6 +984,8 @@ async function sendToMediaForge(payload) {
         const health = await checkBridgeHealth();
         if (!health.connected) break;
       }
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
   return { success: false, error: "MediaForge desktop app is not running. Please start MediaForge." };
@@ -1226,7 +1235,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       const targetUrl = payload.url || payload.page_url || "";
       if (targetUrl.startsWith("http")) {
         try {
-          const netscape = await extractNetscapeCookies(targetUrl);
+          const netscape = await Promise.race([
+            extractNetscapeCookies(targetUrl),
+            new Promise((resolve) => setTimeout(() => resolve(""), 300)),
+          ]);
           if (netscape) {
             payload.netscape_cookies = netscape;
           }
