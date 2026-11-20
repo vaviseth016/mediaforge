@@ -13,6 +13,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,14 @@ def build_portable() -> None:
         shutil.copytree(ext_src, ext_dst, ignore=shutil.ignore_patterns(".git*", "__pycache__"))
         print("  Copied browser_extension to distribution")
 
+    ext_version = "1.2.3"
+    manifest_path = ext_dst / "manifest.json"
+    if manifest_path.exists():
+        try:
+            ext_version = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("version", ext_version))
+        except Exception:
+            pass
+
     guide_path = APP_DIR / "SETUP_GUIDE.txt"
     guide_path.write_text(
         (
@@ -83,7 +92,7 @@ def build_portable() -> None:
             "   - ប្រើ Portable (.zip): ពន្លា ZIP រួចចុចពីរដងលើ MediaForge.exe ប្រើបានភ្លាម!\n"
             "   - មិនចាំបាច់ដំឡើង Python, FFmpeg, aria2c ឬ Node.js បន្ថែមទេ (មានភ្ជាប់ស្រាប់ទាំងអស់)។\n"
             "   - គ្មាន Cookie ឬទិន្នន័យផ្ទាល់ខ្លួនរបស់អ្នកផ្សេងឡើយ (100% ស្អាត)។\n\n"
-            "2. ដំឡើង Browser Extension (v1.2.1):\n"
+            f"2. ដំឡើង Browser Extension (v{ext_version}):\n"
             "   - Chrome / Brave / Edge / Opera / Vivaldi:\n"
             "     បើក chrome://extensions (ឬ brave://extensions, edge://extensions)\n"
             "     -> បើក Developer mode -> ចុច Load unpacked -> រើស folder 'browser_extension'\n"

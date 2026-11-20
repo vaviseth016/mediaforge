@@ -27,7 +27,7 @@ def test_p2_extension_manifests_and_firefox_sync() -> None:
     assert "storage" in chrome_manifest["permissions"]
     assert "downloads" in ff_manifest["permissions"]
 
-    for shared_file in ("background.js", "content.js", "content.css", "page_sniffer.js"):
+    for shared_file in ("background.js", "content.js", "content.css", "page_sniffer.js", "popup.js"):
         assert (EXT_DIR / shared_file).read_bytes() == (FIREFOX_DIR / shared_file).read_bytes()
 
 
@@ -40,8 +40,10 @@ def test_p2_extension_js_syntax_valid() -> None:
         EXT_DIR / "background.js",
         EXT_DIR / "content.js",
         EXT_DIR / "page_sniffer.js",
+        EXT_DIR / "popup.js",
         FIREFOX_DIR / "background.js",
         FIREFOX_DIR / "content.js",
+        FIREFOX_DIR / "popup.js",
     ):
         completed = subprocess.run(
             [str(node_exe), "--check", str(js_path)],
@@ -102,74 +104,273 @@ def test_p2_extension_hardening_features_present() -> None:
     assert "CustomEvent" not in sniffer
     assert "getCurrentUrlVideoId" in sniffer
     assert "matchesCurrentUrl" in sniffer
-    # 5. YouTube watch page never hijacks URL from #movie_player .ytp-next-button / endscreen links
+    # 5. Cross-platform dedicated video page lock & HLS episode switching (v1.2.2 + v1.2.3)
     assert "if (pageVideoId && !previewCard)" in content
     assert "if (isYouTube && getYouTubeVideoIdFromUrl(window.location.href))" in content
+    assert "function isDedicatedPlatformVideoPage(url)" in content
+    assert "preferPlatformPermalink" in content
+    assert "replaceHls" in bg
+    assert "getUrlDirectoryPrefix" in bg
+    popup = (EXT_DIR / "popup.js").read_text(encoding="utf-8")
+    assert "isSupportedPlatformUrl" in popup
+    assert "preferPlatformFormats" in popup
 
 
-def test_p2_youtube_watch_page_never_resolves_next_button_video() -> None:
-    """Verify resolveVideoPermalink returns current YouTube video, never .ytp-next-button."""
+def test_p2_cross_platform_video_permalink_and_stream_targeting() -> None:
+    """Verify dedicated single-video pages across YouTube, Facebook, TikTok, Instagram, X, and Vimeo
+    never hijack URLs from Next/Suggested/Quoted links or preloaded/ad network streams, while feed
+    cards still resolve their per-post permalinks cleanly."""
     node_exe = ROOT / "packaging" / "tools" / "node.exe"
     if not node_exe.is_file():
         pytest.skip("Bundled node.exe not present in packaging/tools")
 
-    # Extract getYouTubeVideoIdFromUrl and resolveVideoPermalink directly from content.js and run in Node
     script = r"""
 const fs = require('fs');
 const src = fs.readFileSync(process.argv[1], 'utf8');
-const fn1Match = src.match(/function getYouTubeVideoIdFromUrl\(url\)[\s\S]*?\n  \}/);
-const fn2Match = src.match(/function resolveVideoPermalink\(video\)[\s\S]*?\n  \}/);
-if (!fn1Match || !fn2Match) throw new Error('Could not extract functions');
+const domainsMatch = src.match(/const KNOWN_YTDL_DOMAINS = \[[\s\S]*?\];/);
+const fnDedicated = src.match(/function isDedicatedPlatformVideoPage\(url\)[\s\S]*?\n  \}/);
+const fnId = src.match(/function getDedicatedPlatformVideoId\(url\)[\s\S]*?\n  \}/);
+const fnYtId = src.match(/function getYouTubeVideoIdFromUrl\(url\)[\s\S]*?\n  \}/);
+const fnResolve = src.match(/function resolveVideoPermalink\(video\)[\s\S]*?\n  \}/);
+const fnSendBest = src.match(/function sendBestStreamToApp\(autoStart, allowPlaylist = false\)[\s\S]*?\n  \}/);
+if (!domainsMatch || !fnDedicated || !fnId || !fnYtId || !fnResolve || !fnSendBest) {
+  throw new Error('Could not extract required functions from content.js');
+}
 
-global.window = {
-  location: {
-    hostname: 'www.youtube.com',
-    href: 'https://www.youtube.com/watch?v=CURRENT_VIDEO_A&list=RD123'
-  }
-};
+global.window = { location: { hostname: '', href: '' } };
 global.document = { body: {} };
 let activeVideoElement = null;
+let detectedStreams = [];
+let detectedFormats = [];
+let lastSentUrl = '';
+function sendStreamPayload(url) { lastSentUrl = url; }
+function showToast() {}
 
-eval(fn1Match[0]);
-eval(fn2Match[0]);
+eval([
+  domainsMatch[0].replace(/^const\s+/, 'var '),
+  fnYtId[0],
+  fnDedicated[0],
+  fnId[0],
+  fnResolve[0],
+  fnSendBest[0],
+].join('\n'));
 
-// Simulate YouTube #movie_player with .ytp-next-button pointing to a DIFFERENT video!
-const moviePlayer = {
+function setUrl(u) {
+  const parsed = new URL(u);
+  global.window.location = { hostname: parsed.hostname, href: u };
+}
+
+function assertEq(label, actual, expected) {
+  if (actual !== expected) {
+    throw new Error(`[${label}] Expected "${expected}", got "${actual}"`);
+  }
+}
+
+// 1. YouTube /watch?v=A with .ytp-next-button pointing to B -> MUST keep A
+setUrl('https://www.youtube.com/watch?v=CURRENT_VIDEO_A&list=RD123');
+const ytPlayer = {
   parentElement: document.body,
   getAttribute: () => '',
-  querySelector: (sel) => ({ href: 'https://www.youtube.com/watch?v=WRONG_NEXT_VIDEO_B' }),
+  querySelector: () => ({ href: 'https://www.youtube.com/watch?v=WRONG_NEXT_VIDEO_B' }),
 };
-const videoEl = {
+const ytVideo = {
   isConnected: true,
   currentSrc: 'blob:https://www.youtube.com/uuid-1234',
   src: '',
-  parentElement: moviePlayer,
+  parentElement: ytPlayer,
   closest: () => null,
   querySelector: () => null,
 };
+assertEq('YT watch', resolveVideoPermalink(ytVideo), 'https://www.youtube.com/watch?v=CURRENT_VIDEO_A&list=RD123');
 
-const resolved = resolveVideoPermalink(videoEl);
-if (resolved !== 'https://www.youtube.com/watch?v=CURRENT_VIDEO_A&list=RD123') {
-  throw new Error('Expected CURRENT_VIDEO_A, got: ' + resolved);
-}
-
-// Simulate YouTube Home feed preview card -> MUST resolve the preview card's video!
-global.window.location.href = 'https://www.youtube.com/';
-const cardEl = {
+// 2. YouTube Home feed preview card -> MUST resolve card video C
+setUrl('https://www.youtube.com/');
+const ytCard = {
   querySelector: () => ({ href: 'https://www.youtube.com/watch?v=FEED_CARD_VIDEO_C' }),
 };
-const feedVideoEl = {
+const ytFeedVideo = {
   isConnected: true,
   currentSrc: 'blob:https://www.youtube.com/uuid-5678',
   src: '',
-  parentElement: cardEl,
-  closest: () => cardEl,
+  parentElement: ytCard,
+  closest: () => ytCard,
   querySelector: () => null,
 };
-const feedResolved = resolveVideoPermalink(feedVideoEl);
-if (feedResolved !== 'https://www.youtube.com/watch?v=FEED_CARD_VIDEO_C') {
-  throw new Error('Expected FEED_CARD_VIDEO_C, got: ' + feedResolved);
-}
+assertEq('YT home card', resolveVideoPermalink(ytFeedVideo), 'https://www.youtube.com/watch?v=FEED_CARD_VIDEO_C');
+
+// 3. Facebook /reel/111 (theater layout, no <article>) with Next Reel link -> MUST keep 111
+setUrl('https://www.facebook.com/reel/111111111111');
+const fbReelWrap = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: () => ({ getAttribute: () => '/reel/999999999999', href: 'https://www.facebook.com/reel/999999999999' }),
+};
+const fbReelVideo = {
+  isConnected: true,
+  currentSrc: 'https://video.xx.fbcdn.net/v/video-only-chunk.mp4?efg=1',
+  src: '',
+  parentElement: fbReelWrap,
+  closest: () => null,
+  querySelector: () => null,
+};
+assertEq('FB reel dedicated', resolveVideoPermalink(fbReelVideo), 'https://www.facebook.com/reel/111111111111');
+
+// 3b. sendBestStreamToApp on FB /reel/111 with preloaded/ad detectedStreams -> MUST send page URL, not ad!
+activeVideoElement = fbReelVideo;
+detectedStreams = [{ url: 'https://video.xx.fbcdn.net/v/preloaded_next_reel.mp4', type: 'video' }];
+detectedFormats = [];
+sendBestStreamToApp(true, false);
+assertEq('FB reel sendBestStreamToApp', lastSentUrl, 'https://www.facebook.com/reel/111111111111');
+
+// 4. Facebook Watch /watch/?v=222 without <article> -> MUST keep 222
+setUrl('https://www.facebook.com/watch/?v=222222222222');
+assertEq('FB watch dedicated', resolveVideoPermalink(fbReelVideo), 'https://www.facebook.com/watch/?v=222222222222');
+
+// 5. Facebook Home Feed inside [role="article"] -> MUST resolve that post's reel link
+setUrl('https://www.facebook.com/');
+const fbPostCard = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: () => ({ getAttribute: () => '/reel/333333333333?s=feed', href: 'https://www.facebook.com/reel/333333333333?s=feed' }),
+};
+const fbFeedVideo = {
+  isConnected: true,
+  currentSrc: 'blob:https://www.facebook.com/feed-1',
+  src: '',
+  parentElement: fbPostCard,
+  closest: () => fbPostCard,
+  querySelector: () => null,
+};
+assertEq('FB feed post', resolveVideoPermalink(fbFeedVideo), 'https://www.facebook.com/reel/333333333333');
+
+// 6. TikTok dedicated /@alice/video/777 without <article> + suggested link -> MUST keep 777
+setUrl('https://www.tiktok.com/@alice/video/7777777777777777777');
+const ttWrap = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: () => ({ href: 'https://www.tiktok.com/@bob/video/8888888888888888888' }),
+};
+const ttVideo = {
+  isConnected: true,
+  currentSrc: 'https://v16-webapp.tiktok.com/video.mp4?a=1',
+  src: '',
+  parentElement: ttWrap,
+  closest: () => null,
+  querySelector: () => null,
+};
+assertEq('TikTok dedicated', resolveVideoPermalink(ttVideo), 'https://www.tiktok.com/@alice/video/7777777777777777777');
+
+// 7. TikTok For You feed (/) -> MUST resolve feed item link
+setUrl('https://www.tiktok.com/foryou');
+const ttFeedCard = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: () => ({ href: 'https://www.tiktok.com/@charlie/video/9999999999999999999' }),
+};
+const ttFeedVideo = {
+  isConnected: true,
+  currentSrc: 'blob:https://www.tiktok.com/feed-2',
+  src: '',
+  parentElement: ttFeedCard,
+  closest: () => ttFeedCard,
+  querySelector: () => null,
+};
+assertEq('TikTok For You', resolveVideoPermalink(ttFeedVideo), 'https://www.tiktok.com/@charlie/video/9999999999999999999');
+
+// 8. Instagram dedicated /reel/ABC123/ without <article> -> MUST keep ABC123
+setUrl('https://www.instagram.com/reel/ABC123/');
+const igWrap = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: () => ({ href: 'https://www.instagram.com/reel/OTHER999/' }),
+};
+const igVideo = {
+  isConnected: true,
+  currentSrc: 'blob:https://www.instagram.com/ig-1',
+  src: '',
+  parentElement: igWrap,
+  closest: () => null,
+  querySelector: () => null,
+};
+assertEq('Instagram dedicated', resolveVideoPermalink(igVideo), 'https://www.instagram.com/reel/ABC123/');
+
+// 9. X/Twitter dedicated /alice/status/111 with quoted tweet /bob/status/999 inside SAME <article>
+setUrl('https://x.com/alice/status/111');
+const xArticle = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelectorAll: () => [
+    { getAttribute: () => '/bob/status/999', href: 'https://x.com/bob/status/999' },
+    { getAttribute: () => '/alice/status/111', href: 'https://x.com/alice/status/111' },
+  ],
+  querySelector: (sel) => {
+    if (sel === 'a[href*="/status/"]') return { href: 'https://x.com/bob/status/999' };
+    return null;
+  },
+};
+const xVideo = {
+  isConnected: true,
+  currentSrc: 'blob:https://x.com/x-1',
+  src: '',
+  parentElement: xArticle,
+  closest: () => xArticle,
+  querySelector: () => null,
+};
+assertEq('X dedicated w/ quoted tweet', resolveVideoPermalink(xVideo), 'https://x.com/alice/status/111');
+
+// 10. X/Twitter Home feed (/home) with quoted tweet -> prefers <time> parent permalink over quoted tweet!
+setUrl('https://x.com/home');
+const outerStatusLink = { href: 'https://x.com/outer_user/status/555' };
+const xHomeArticle = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: (sel) => {
+    if (sel === 'a[href*="/status/"] time') return { closest: () => outerStatusLink };
+    if (sel === 'a[href*="/status/"]') return { href: 'https://x.com/quoted_user/status/999' };
+    return null;
+  },
+};
+const xHomeVideo = {
+  isConnected: true,
+  currentSrc: 'blob:https://x.com/x-2',
+  src: '',
+  parentElement: xHomeArticle,
+  closest: () => xHomeArticle,
+  querySelector: () => null,
+};
+assertEq('X home feed outer tweet', resolveVideoPermalink(xHomeVideo), 'https://x.com/outer_user/status/555');
+
+// 11. Vimeo dedicated page ignores ad stream in detectedStreams
+setUrl('https://vimeo.com/123456789');
+activeVideoElement = {
+  isConnected: true,
+  currentSrc: 'blob:https://vimeo.com/v1',
+  src: '',
+  parentElement: document.body,
+  closest: () => null,
+  querySelector: () => null,
+};
+detectedStreams = [{ url: 'https://ads.example.com/preroll.m3u8', type: 'hls' }];
+sendBestStreamToApp(true, false);
+assertEq('Vimeo dedicated', lastSentUrl, 'https://vimeo.com/123456789');
+
+// 12. Generic HLS movie site (SabayFlix) uses newest HLS stream at index 0
+setUrl('https://sabayflix.com/watch/drama-1');
+activeVideoElement = {
+  isConnected: true,
+  currentSrc: 'blob:https://sabayflix.com/ep2',
+  src: '',
+  parentElement: document.body,
+  closest: () => null,
+  querySelector: () => null,
+};
+detectedStreams = [
+  { url: 'https://cdn.sabayflix.com/ep2/master.m3u8', type: 'hls' },
+  { url: 'https://cdn.sabayflix.com/ep1/master.m3u8', type: 'hls' },
+];
+sendBestStreamToApp(true, false);
+assertEq('SabayFlix newest episode', lastSentUrl, 'https://cdn.sabayflix.com/ep2/master.m3u8');
+
 console.log('OK');
 """
     completed = subprocess.run(
@@ -182,10 +383,91 @@ console.log('OK');
     assert "OK" in completed.stdout
 
 
+def test_p2_background_hls_episode_switch_and_newest_mp4_priority() -> None:
+    """Verify background.js addMediaForTab replaces Episode 1 master.m3u8 with Episode 2 on same-URL
+    SPA switches (SabayFlix/KissKH/DramaBox/FlickReels), skips sub-renditions, and puts newest MP4 first."""
+    node_exe = ROOT / "packaging" / "tools" / "node.exe"
+    if not node_exe.is_file():
+        pytest.skip("Bundled node.exe not present in packaging/tools")
+
+    script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const fnBase = src.match(/function getUrlBaseWithoutQuery\(rawUrl\)[\s\S]*?\n\}/);
+const fnDir = src.match(/function getUrlDirectoryPrefix\(rawUrl\)[\s\S]*?\n\}/);
+const fnAdd = src.match(/function addMediaForTab\(tabId, mediaItem\)[\s\S]*?\n\}/);
+if (!fnBase || !fnDir || !fnAdd) {
+  throw new Error('Could not extract addMediaForTab helpers from background.js');
+}
+
+const tabMediaStore = new Map();
+const MAX_PERSISTED_ITEMS_PER_TAB = 30;
+const notifications = [];
+function schedulePersistTabMedia() {}
+function updateBadge() {}
+function safeSendTabMessage(_tabId, msg) { notifications.push(msg); }
+global.chrome = {
+  runtime: { lastError: null },
+  tabs: { get: (id, cb) => cb({ id, title: 'Drama', url: 'https://sabayflix.com/watch/drama' }) },
+};
+
+eval(fnBase[0]);
+eval(fnDir[0]);
+eval(fnAdd[0]);
+
+function assertEq(label, actual, expected) {
+  if (actual !== expected) {
+    throw new Error(`[${label}] Expected "${expected}", got "${actual}"`);
+  }
+}
+
+// Episode 1 master playlist arrives
+addMediaForTab(1, { url: 'https://cdn.sabay.com/ep1/master.m3u8?token=1', type: 'hls', timestamp: 100 });
+assertEq('Ep1 master stored', tabMediaStore.get(1)[0].url, 'https://cdn.sabay.com/ep1/master.m3u8?token=1');
+
+// Episode 1 sub-rendition (720p) arrives -> MUST be discarded
+addMediaForTab(1, { url: 'https://cdn.sabay.com/ep1/720p/index.m3u8', type: 'hls', timestamp: 110 });
+assertEq('Ep1 720p ignored', tabMediaStore.get(1)[0].url, 'https://cdn.sabay.com/ep1/master.m3u8?token=1');
+
+// Episode 1 same-folder variant playlist arrives -> MUST be discarded
+addMediaForTab(1, { url: 'https://cdn.sabay.com/ep1/prog_index.m3u8', type: 'hls', timestamp: 120 });
+assertEq('Ep1 variant ignored', tabMediaStore.get(1)[0].url, 'https://cdn.sabay.com/ep1/master.m3u8?token=1');
+
+// User switches to Episode 2 on same SPA URL -> Episode 2 master MUST replace Episode 1!
+addMediaForTab(1, { url: 'https://cdn.sabay.com/ep2/master.m3u8?token=2', type: 'hls', timestamp: 200 });
+assertEq('Ep2 replaces Ep1', tabMediaStore.get(1)[0].url, 'https://cdn.sabay.com/ep2/master.m3u8?token=2');
+assertEq('Ep2 replaceHls flag', notifications[notifications.length - 1].replaceHls, true);
+
+// User switches to Episode 3 using non-master filename in different folder -> MUST replace Episode 2!
+addMediaForTab(1, { url: 'https://cdn.sabay.com/ep3/playlist.m3u8?token=3', type: 'hls', timestamp: 300 });
+assertEq('Ep3 replaces Ep2', tabMediaStore.get(1)[0].url, 'https://cdn.sabay.com/ep3/playlist.m3u8?token=3');
+
+// User goes back to Episode 1 -> MUST replace Episode 3!
+addMediaForTab(1, { url: 'https://cdn.sabay.com/ep1/master.m3u8?token=4', type: 'hls', timestamp: 400 });
+assertEq('Back to Ep1', tabMediaStore.get(1)[0].url, 'https://cdn.sabay.com/ep1/master.m3u8?token=4');
+
+// Direct MP4: Pre-roll ad arrives first, then Main Movie arrives -> Main Movie MUST be at index 0!
+addMediaForTab(2, { url: 'https://cdn.site.com/ads/preroll.mp4', type: 'video', timestamp: 100 });
+addMediaForTab(2, { url: 'https://cdn.site.com/movies/main_movie.mp4', type: 'video', timestamp: 200 });
+assertEq('Main movie newest-first', tabMediaStore.get(2)[0].url, 'https://cdn.site.com/movies/main_movie.mp4');
+
+console.log('OK');
+"""
+    completed = subprocess.run(
+        [str(node_exe), "-e", script, str(EXT_DIR / "background.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, f"Node test failed: {completed.stderr}\n{completed.stdout}"
+    assert "OK" in completed.stdout
+
+
 def test_p2_bridge_http_focus_endpoint_emits_focus_action() -> None:
     import socket
 
     from PySide6.QtWidgets import QApplication
+
     from mediaforge.services.browser_bridge import BrowserBridgeServer
 
     _app = QApplication.instance() or QApplication(["mediaforge-tests"])
@@ -240,6 +522,7 @@ def test_p2_controller_focus_action_does_not_analyze_url() -> None:
 
 def test_p2_history_filter_emits_no_deprecation_warnings() -> None:
     from PySide6.QtWidgets import QApplication
+
     from mediaforge.ui.pages.history import HistoryFilter, HistoryModel
 
     _app = QApplication.instance() or QApplication(["mediaforge-tests"])

@@ -206,13 +206,105 @@
     return `${secs} sec`;
   }
 
+  const KNOWN_YTDL_DOMAINS = [
+    "youtube.com", "youtu.be", "tiktok.com", "vimeo.com", "twitter.com", "x.com",
+    "instagram.com", "facebook.com", "fb.watch", "reddit.com", "twitch.tv",
+    "dailymotion.com", "bilibili.com", "soundcloud.com", "pinterest.com"
+  ];
+
+  /**
+   * Return true when `url` is already a dedicated single-video / single-post page on a
+   * known yt-dlp platform (YouTube, Facebook, TikTok, Instagram, X, Vimeo, Twitch, Reddit,
+   * Bilibili, Dailymotion). On dedicated pages we lock to `url` instead of walking the DOM
+   * into "Up Next / Suggested / Quoted" links or hijacking with preloaded/ad network streams.
+   */
+  function isDedicatedPlatformVideoPage(url) {
+    try {
+      const parsed = new URL(url || window.location.href);
+      const host = parsed.hostname.toLowerCase();
+      const path = parsed.pathname;
+
+      if (host.includes("youtube.com") || host.includes("youtu.be")) {
+        return Boolean(getYouTubeVideoIdFromUrl(parsed.href));
+      }
+      if (host.includes("fb.watch")) {
+        return path.length > 1;
+      }
+      if (host.includes("facebook.com")) {
+        if (/^\/reel\/[^/]+/i.test(path)) return true;
+        if (/^\/share\/[rv]\/[^/]+/i.test(path)) return true;
+        if (/\/videos\/\d+/i.test(path)) return true;
+        if (path.startsWith("/watch") && parsed.searchParams.get("v")) return true;
+        return false;
+      }
+      if (host.includes("tiktok.com")) {
+        return /\/@[^/]+\/(video|photo)\/\d+/i.test(path) || /^\/t\/[^/]+/i.test(path);
+      }
+      if (host.includes("instagram.com")) {
+        return /^\/(reel|reels|p|tv)\/[^/]+/i.test(path);
+      }
+      if (host.includes("x.com") || host.includes("twitter.com")) {
+        return /^\/[^/]+\/status\/\d+/i.test(path) || /^\/i\/status\/\d+/i.test(path);
+      }
+      if (host.includes("vimeo.com")) {
+        return /^\/\d+/.test(path) || /\/video\/\d+/i.test(path);
+      }
+      if (host.includes("twitch.tv")) {
+        return /^\/videos\/\d+/i.test(path) || /\/clip\/[^/]+/i.test(path);
+      }
+      if (host.includes("reddit.com")) {
+        return /\/comments\/[^/]+/i.test(path);
+      }
+      if (host.includes("bilibili.com")) {
+        return /^\/video\/(BV|av)[^/]+/i.test(path) || /^\/bangumi\/play\/[^/]+/i.test(path);
+      }
+      if (host.includes("dailymotion.com")) {
+        return /^\/video\/[^/]+/i.test(path);
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  /**
+   * Extract a short unique video/post identifier from a dedicated platform URL (for matching
+   * whether an enclosing <article> belongs to the current page vs a sibling reply/card).
+   */
+  function getDedicatedPlatformVideoId(url) {
+    try {
+      const parsed = new URL(url || window.location.href);
+      const host = parsed.hostname.toLowerCase();
+      const path = parsed.pathname;
+      if (host.includes("youtube.com") || host.includes("youtu.be")) {
+        return getYouTubeVideoIdFromUrl(parsed.href) || "";
+      }
+      if (host.includes("facebook.com")) {
+        const m = path.match(/\/(?:reel|videos)\/([^/?#]+)/i);
+        if (m) return m[1];
+        return parsed.searchParams.get("v") || "";
+      }
+      if (host.includes("tiktok.com")) {
+        const m = path.match(/\/(?:video|photo)\/(\d+)/i);
+        return m ? m[1] : "";
+      }
+      if (host.includes("instagram.com")) {
+        const m = path.match(/^\/(?:reel|reels|p|tv)\/([^/?#]+)/i);
+        return m ? m[1] : "";
+      }
+      if (host.includes("x.com") || host.includes("twitter.com")) {
+        const m = path.match(/\/status\/(\d+)/i);
+        return m ? m[1] : "";
+      }
+    } catch (e) {}
+    return "";
+  }
+
   /**
    * Resolve the specific post/reel/short/video permalink URL for a given <video> element
    * when on a multi-video page or infinite-scroll feed (Facebook, TikTok, YouTube Feed, Instagram, X).
    *
-   * IMPORTANT: On dedicated single-video pages (especially YouTube /watch?v=..., /shorts/...,
-   * /live/..., /embed/...), NEVER walk up into #movie_player controls (like .ytp-next-button,
-   * endscreen cards, or sidebar recommendations) which contain links to DIFFERENT videos!
+   * IMPORTANT: On dedicated single-video pages (YouTube /watch?v=..., Facebook /reel/... /watch/?v=...,
+   * TikTok /@user/video/..., Instagram /reel/... /p/..., X /status/..., Vimeo, Twitch, Reddit, Bilibili,
+   * Dailymotion), NEVER walk up into player controls, "Up Next / Suggested" panels, or quoted tweets!
    */
   function resolveVideoPermalink(video) {
     const targetVideo = video || activeVideoElement;
@@ -224,6 +316,8 @@
     }
 
     const isYouTube = host.includes("youtube.com") || host.includes("youtu.be");
+    const isKnownPlatform = KNOWN_YTDL_DOMAINS.some((d) => host.includes(d));
+    const isDedicatedPage = isDedicatedPlatformVideoPage(pageUrl);
 
     // 0. YouTube dedicated video pages (/watch?v=..., /shorts/..., /live/..., /embed/...):
     //    Always return the current video's canonical URL unless the <video> is explicitly inside
@@ -255,37 +349,55 @@
       return pageUrl;
     }
 
-    // 1. Direct non-blob video src (if it is an actual http(s) stream or media file)
-    const directSrc = targetVideo.currentSrc || targetVideo.src || "";
-    if (
-      directSrc &&
-      !directSrc.startsWith("blob:") &&
-      !directSrc.startsWith("data:") &&
-      (/\.(mp4|m3u8|mpd|webm|mkv|mov)(\?|$)/i.test(directSrc) ||
-        (!host.includes("facebook.com") &&
-          !host.includes("tiktok.com") &&
-          !host.includes("instagram.com") &&
-          !host.includes("x.com") &&
-          !host.includes("twitter.com")))
-    ) {
-      return directSrc;
+    // 1. Direct non-blob video src on generic/non-yt-dlp sites ONLY.
+    //    On known yt-dlp platforms (Facebook, TikTok, Instagram, X, Vimeo, Twitch, Reddit, Bilibili,
+    //    Dailymotion), never return ephemeral or video-only CDN URLs instead of the post permalink.
+    if (!isKnownPlatform) {
+      const directSrc = targetVideo.currentSrc || targetVideo.src || "";
+      if (directSrc && !directSrc.startsWith("blob:") && !directSrc.startsWith("data:")) {
+        return directSrc;
+      }
+
+      // Check <source src="..."> inside <video>
+      try {
+        const sourceEl = targetVideo.querySelector("source[src]");
+        const sourceSrc = sourceEl ? sourceEl.getAttribute("src") || "" : "";
+        if (sourceSrc && !sourceSrc.startsWith("blob:") && !sourceSrc.startsWith("data:")) {
+          return new URL(sourceSrc, pageUrl).href;
+        }
+      } catch (e) {}
     }
 
-    // Check <source src="..."> inside <video>
-    try {
-      const sourceEl = targetVideo.querySelector("source[src]");
-      const sourceSrc = sourceEl ? sourceEl.getAttribute("src") || "" : "";
-      if (sourceSrc && !sourceSrc.startsWith("blob:") && !sourceSrc.startsWith("data:")) {
-        return new URL(sourceSrc, pageUrl).href;
-      }
-    } catch (e) {}
-
-    // 2. For social media feeds (Facebook, TikTok, Instagram, X), scope lookup strictly to the
-    //    enclosing post/article card (max depth 8) so we never jump into sidebar recommendations.
+    // 2. Scope social media lookup strictly to the enclosing post/article card.
     const postContainer =
       targetVideo.closest(
         'article, [role="article"], [data-e2e="recommend-list-item-container"], [data-e2e="feed-item"]'
       ) || null;
+
+    // 2a. On dedicated single-video pages (Facebook Watch/Reel, TikTok /@u/video/..., Instagram /reel/...,
+    //     X /status/..., Vimeo, Twitch, Reddit, Bilibili, Dailymotion):
+    //     - If the player is NOT inside a distinct post/article card (theater/single-player layout),
+    //       lock immediately to `pageUrl` so we NEVER walk into "Next Reel / Suggested" links!
+    //     - Even if wrapped in an <article> (e.g. X status page with a quoted tweet or Facebook single post),
+    //       if that container already references the current page's video/status ID, lock to `pageUrl`!
+    if (isDedicatedPage) {
+      if (!postContainer) {
+        return pageUrl;
+      }
+      const currentId = getDedicatedPlatformVideoId(pageUrl);
+      if (currentId) {
+        try {
+          const allLinks = postContainer.querySelectorAll ? postContainer.querySelectorAll("a[href]") : [];
+          for (const a of allLinks) {
+            const h = (a.getAttribute && a.getAttribute("href")) || a.href || "";
+            if (h.includes(currentId)) {
+              return pageUrl;
+            }
+          }
+        } catch (e) {}
+      }
+    }
+
     const stopNode = postContainer ? postContainer.parentElement : document.body;
 
     let node = targetVideo.parentElement;
@@ -345,7 +457,15 @@
             return `${abs.origin}${abs.pathname}`;
           }
         } else if (host.includes("x.com") || host.includes("twitter.com")) {
-          const xLink = node.querySelector('a[href*="/status/"]');
+          // Prefer the tweet's own timestamp permalink (wraps <time>) over any quoted-tweet link
+          let xLink = null;
+          const timeEl = node.querySelector('a[href*="/status/"] time');
+          if (timeEl && typeof timeEl.closest === "function") {
+            xLink = timeEl.closest('a[href*="/status/"]');
+          }
+          if (!xLink) {
+            xLink = node.querySelector('a[href*="/status/"]');
+          }
           if (xLink && xLink.href) {
             const abs = new URL(xLink.href, pageUrl);
             const m = abs.pathname.match(/^(\/[^/]+\/status\/\d+)/);
@@ -868,12 +988,6 @@
     return null;
   }
 
-  const KNOWN_YTDL_DOMAINS = [
-    "youtube.com", "youtu.be", "tiktok.com", "vimeo.com", "twitter.com", "x.com",
-    "instagram.com", "facebook.com", "fb.watch", "reddit.com", "twitch.tv",
-    "dailymotion.com", "bilibili.com", "soundcloud.com", "pinterest.com"
-  ];
-
   /**
    * Request format ladder from in-page sniffer (0ms) or on-demand from desktop bridge.
    *
@@ -1184,7 +1298,7 @@
         if (message.tabTitle) {
           cachedTabTitle = message.tabTitle;
         }
-        addStreamToList(message.media);
+        addStreamToList(message.media, Boolean(message.replaceHls));
         showFloatingPanel(activeVideoElement);
         updatePanelContent();
         return;
@@ -1211,7 +1325,8 @@
             cachedTabTitle = response.tabTitle;
           }
           if (Array.isArray(response.media) && response.media.length > 0) {
-            response.media.forEach(addStreamToList);
+            // Preserve newest-first ordering supplied by background.js
+            [...response.media].reverse().forEach((m) => addStreamToList(m, false));
             showFloatingPanel(activeVideoElement);
           }
           updatePanelContent();
@@ -1241,11 +1356,21 @@
         }, { passive: true });
       });
 
-      // Multi-video pages: hovering a video switches the floating pill to that video
+      // Multi-video pages: hovering a video switches the floating pill to that video,
+      // EXCEPT on dedicated single-video pages where the main video is actively playing
+      // (prevents hovering a sidebar preview thumbnail from hijacking the main video).
       video.addEventListener(
         "mouseenter",
         () => {
           if (isPanelOpen || isDragging) return;
+          if (
+            isDedicatedPlatformVideoPage(window.location.href) &&
+            activeVideoElement &&
+            activeVideoElement.isConnected &&
+            !activeVideoElement.paused
+          ) {
+            return;
+          }
           const rect = video.getBoundingClientRect();
           if (rect.width >= 140 && rect.height >= 100 && activeVideoElement !== video) {
             onMediaActivity(video);
@@ -1343,10 +1468,12 @@
 
     const currentSrc = video.currentSrc || video.src || "";
     const resolvedPermalink = resolveVideoPermalink(video);
-    const isNewVideo =
-      activeVideoElement !== video ||
-      (currentSrc && currentSrc !== lastActiveVideoSrc) ||
-      (resolvedPermalink && resolvedPermalink !== currentVideoPermalink);
+    const permalinkChanged = Boolean(
+      resolvedPermalink && currentVideoPermalink && resolvedPermalink !== currentVideoPermalink
+    );
+    const srcChanged = Boolean(currentSrc && lastActiveVideoSrc && currentSrc !== lastActiveVideoSrc);
+    const elementChanged = activeVideoElement !== null && activeVideoElement !== video;
+    const isNewVideo = elementChanged || srcChanged || permalinkChanged;
 
     activeVideoElement = video;
     if (currentSrc) {
@@ -1356,11 +1483,22 @@
       currentVideoPermalink = resolvedPermalink;
     }
 
-    if (isNewVideo && isSrcChange) {
-      // Clear old streams if video source or permalink changed
-      detectedStreams = [];
+    if (isNewVideo) {
+      // Clear stale quality formats from the previously active feed/post video immediately
       detectedFormats = [];
+      lastFetchedUrl = "";
       lastRenderedKey = "";
+
+      if (permalinkChanged) {
+        detectedStreams = [];
+      } else if (srcChanged || isSrcChange) {
+        // Prune older episode/video streams while keeping any fresh manifest captured within
+        // the last 2.5s (avoids racing HLS.js loadSource() -> blob: attachMedia() on episode switches)
+        const freshCutoff = Date.now() - 2500;
+        detectedStreams = detectedStreams.filter(
+          (s) => typeof s.timestamp === "number" && s.timestamp >= freshCutoff
+        );
+      }
     }
 
     if (currentSrc && !currentSrc.startsWith("blob:") && !currentSrc.startsWith("data:")) {
@@ -1371,7 +1509,7 @@
         format: isM3U8 ? "HLS Master Stream (.m3u8)" : "Direct HTML5 Video",
         timestamp: Date.now(),
       };
-      addStreamToList(mediaItem);
+      addStreamToList(mediaItem, isM3U8);
       safeSendMessage({ action: "REGISTER_PAGE_VIDEO", media: mediaItem });
     }
 
@@ -1380,13 +1518,28 @@
   }
 
   /**
-   * Add a stream to the local stream registry
+   * Add a stream to the local stream registry (newest-first so index 0 is always the active episode/video)
    */
-  function addStreamToList(media) {
+  function addStreamToList(media, replaceHls = false) {
     if (!media || !media.url) return;
-    const exists = detectedStreams.some((s) => s.url === media.url);
-    if (!exists) {
-      detectedStreams.push(media);
+    const isHls = media.type === "hls" || media.url.includes(".m3u8");
+    if (isHls && replaceHls) {
+      detectedStreams = detectedStreams.filter(
+        (s) => s.type !== "hls" && !(s.url && s.url.includes(".m3u8"))
+      );
+    }
+    const existingIdx = detectedStreams.findIndex((s) => s.url === media.url);
+    if (existingIdx === -1) {
+      detectedStreams.unshift(media);
+      if (detectedStreams.length > 30) {
+        detectedStreams.length = 30;
+      }
+      lastRenderedKey = "";
+      updatePanelContent();
+    } else if (isHls && replaceHls && existingIdx > 0) {
+      const [item] = detectedStreams.splice(existingIdx, 1);
+      detectedStreams.unshift(item);
+      lastRenderedKey = "";
       updatePanelContent();
     }
   }
@@ -2078,10 +2231,21 @@
       return;
     }
 
+    // On known yt-dlp platforms (YouTube, Facebook, TikTok, Instagram, X, Vimeo, Twitch, Reddit,
+    // Bilibili, Dailymotion), never let raw preloaded/ad network streams hijack the active video
+    // when we have a dedicated video page or resolved post permalink — fall through to AUTO/formats.
+    const panelHost = (window.location.hostname || "").toLowerCase();
+    const isSupportedPlatformPage = KNOWN_YTDL_DOMAINS.some((d) => panelHost.includes(d));
+    const panelResolvedPermalink = resolveVideoPermalink(activeVideoElement);
+    const preferPlatformPermalink =
+      isSupportedPlatformPage &&
+      (isDedicatedPlatformVideoPage(window.location.href) ||
+        (panelResolvedPermalink && panelResolvedPermalink !== window.location.href));
+
     // 2. CHECK FOR HLS STREAM (Matches IDM SabayFlix screenshot 100%!)
-    const hlsStream = detectedStreams.find(
-      (s) => s.type === "hls" || (s.url && s.url.includes(".m3u8"))
-    );
+    const hlsStream = !preferPlatformPermalink
+      ? detectedStreams.find((s) => s.type === "hls" || (s.url && s.url.includes(".m3u8")))
+      : null;
 
     if (hlsStream) {
       badge.textContent = "2";
@@ -2161,7 +2325,7 @@
     }
 
     // 3. FALLBACK FOR DIRECT STREAMS DETECTED VIA NETWORK
-    if (detectedStreams.length > 0) {
+    if (!preferPlatformPermalink && detectedStreams.length > 0) {
       const videoStreams = detectedStreams.filter((s) => s.type !== "audio");
       const streamsToRender = videoStreams.length > 0 ? videoStreams : detectedStreams;
       badge.textContent = streamsToRender.length.toString();
@@ -2380,15 +2544,22 @@
 
     let targetUrl = "";
     let topContainer = "mp4";
+    const isDedicatedPage = isDedicatedPlatformVideoPage(window.location.href);
     if (isYouTube && getYouTubeVideoIdFromUrl(window.location.href)) {
       // On YouTube watch/shorts/live/embed pages, ALWAYS download the video currently open in the URL bar!
       // Never override with stale detectedStreams (e.g. ads/previews) or player next-button links.
       targetUrl = window.location.href;
-    } else if (isSupportedPlatform && resolvedPermalink && resolvedPermalink !== window.location.href) {
-      // On social feeds (Facebook Reels, TikTok, Shorts, Instagram), prefer the resolved per-video permalink
-      targetUrl = resolvedPermalink;
+    } else if (
+      isSupportedPlatform &&
+      (isDedicatedPage || (resolvedPermalink && resolvedPermalink !== window.location.href))
+    ) {
+      // On all known yt-dlp platforms (Facebook, TikTok, Instagram, X, Vimeo, Twitch, Reddit, Bilibili,
+      // Dailymotion), prefer the canonical dedicated page URL or resolved feed permalink over raw
+      // preloaded/ad/video-only CDN streams!
+      targetUrl = resolvedPermalink || window.location.href;
     } else if (validStreams.length > 0) {
-      const hls = validStreams.find((s) => s.type === "hls");
+      // detectedStreams is ordered newest-first so first HLS match / index 0 is the currently playing episode/video
+      const hls = validStreams.find((s) => s.type === "hls" || (s.url && s.url.includes(".m3u8")));
       targetUrl = (hls || validStreams[0]).url;
     } else if (activeVideoElement) {
       const src = activeVideoElement.currentSrc || activeVideoElement.src || "";

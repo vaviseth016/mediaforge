@@ -117,6 +117,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  const KNOWN_YTDL_DOMAINS = [
+    "youtube.com", "youtu.be", "tiktok.com", "vimeo.com", "twitter.com", "x.com",
+    "instagram.com", "facebook.com", "fb.watch", "reddit.com", "twitch.tv",
+    "dailymotion.com", "bilibili.com", "soundcloud.com", "pinterest.com"
+  ];
+
+  function isSupportedPlatformUrl(rawUrl) {
+    try {
+      const host = new URL(rawUrl || "").hostname.toLowerCase();
+      return KNOWN_YTDL_DOMAINS.some((d) => host.includes(d));
+    } catch (e) {
+      return false;
+    }
+  }
+
   // Load media or format ladder for current tab
   function loadMedia() {
     if (!activeTab) return;
@@ -137,18 +152,32 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
 
       const targetVideoUrl = activeVideoUrl || cleanMediaUrl(activeTab.url);
+      const preferPlatformFormats = isSupportedPlatformUrl(activeTab.url) || isSupportedPlatformUrl(targetVideoUrl);
 
       safeSendMessage({ action: "GET_TAB_MEDIA", tabId: activeTab.id }, (resp) => {
         detectedStreams = (resp && Array.isArray(resp.media)) ? resp.media : [];
-        if (detectedStreams.length > 0) {
+        if (detectedStreams.length > 0 && !preferPlatformFormats) {
           renderStreams();
         } else {
-          // Query bridge formats for active video permalink or webpage URL
+          // On known yt-dlp platforms (YouTube, Facebook, TikTok, Instagram, X, Vimeo, Twitch, Reddit,
+          // Bilibili, Dailymotion), always resolve formats for the active video permalink FIRST so
+          // preloaded/ad network streams in tabMediaStore never hijack the popup!
           safeSendMessage(
             { action: "GET_VIDEO_FORMATS", url: targetVideoUrl, page_url: activeTab.url, tabId: activeTab.id },
             (fResp) => {
               if (fResp && Array.isArray(fResp.formats) && fResp.formats.length > 0) {
                 detectedFormats = fResp.formats;
+                renderFormats();
+              } else if (preferPlatformFormats && targetVideoUrl) {
+                detectedFormats = [
+                  {
+                    index: 1,
+                    quality: "best",
+                    ext: "mp4",
+                    label: "Best available quality (MP4)",
+                    format_id: null,
+                  },
+                ];
                 renderFormats();
               } else {
                 renderStreams();
@@ -477,6 +506,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (videoId) {
           cleanUrl = `https://www.youtube.com/watch?v=${videoId}`;
         }
+      } else if (parsed.hostname.includes("youtube.com") && parsed.pathname.startsWith("/shorts/")) {
+        const shortId = parsed.pathname.split("/shorts/")[1]?.split("/")[0]?.split("?")[0];
+        if (shortId) {
+          cleanUrl = `https://www.youtube.com/watch?v=${shortId}`;
+        }
+      } else if (parsed.hostname.includes("tiktok.com")) {
+        cleanUrl = `${parsed.origin}${parsed.pathname}`;
       }
     } catch (e) {}
     return cleanUrl;
@@ -506,11 +542,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Download all streams
   btnDownloadAll.addEventListener("click", () => {
-    if (detectedStreams.length > 0) {
-      detectedStreams.forEach(stream => {
-        downloadStream(stream);
-      });
-    } else if (detectedFormats.length > 0) {
+    if (detectedFormats.length > 0) {
       const first = detectedFormats[0];
       const payload = {
         url: activeVideoUrl || cleanMediaUrl(activeTab ? activeTab.url : ""),
@@ -529,6 +561,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (resp && resp.success) {
           window.close();
         }
+      });
+    } else if (detectedStreams.length > 0) {
+      detectedStreams.forEach(stream => {
+        downloadStream(stream);
       });
     } else if (pageVideos.length > 0) {
       pageVideos.forEach((pv) => {

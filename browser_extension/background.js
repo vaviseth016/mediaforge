@@ -539,7 +539,28 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 /**
- * Store detected media stream and notify tab content script & badge
+ * Helpers for comparing HLS manifest paths (distinguishing same-video sub-renditions
+ * from new episodes/videos loaded on the same SPA tab URL).
+ */
+function getUrlBaseWithoutQuery(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch (e) {
+    return String(rawUrl || "").split("?")[0];
+  }
+}
+
+function getUrlDirectoryPrefix(rawUrl) {
+  const base = getUrlBaseWithoutQuery(rawUrl);
+  const slashIdx = base.lastIndexOf("/");
+  return slashIdx >= 0 ? base.slice(0, slashIdx + 1) : base;
+}
+
+/**
+ * Store detected media stream and notify tab content script & badge.
+ * Stores streams newest-first so switching episodes/servers on the same SPA URL
+ * (e.g. SabayFlix, KissKH, DramaBox, FlickReels) always targets the currently playing video.
  */
 function addMediaForTab(tabId, mediaItem) {
   let list = tabMediaStore.get(tabId);
@@ -548,73 +569,9 @@ function addMediaForTab(tabId, mediaItem) {
     tabMediaStore.set(tabId, list);
   }
 
-  // Handle HLS manifests: identify master playlist vs sub-renditions
-  if (mediaItem.type === "hls") {
-    const isMaster = /master\.m3u8/i.test(mediaItem.url);
-    const isSubRendition = /\b(audio|tracks-a|tracks-v|sound|chunklist|sub|segment)\b/i.test(mediaItem.url) ||
-      mediaItem.url.includes("rendition");
-
-    const existingHlsIndex = list.findIndex(item => item.type === "hls");
-    if (existingHlsIndex !== -1) {
-      const existing = list[existingHlsIndex];
-      // If we already have a master playlist, discard any sub-renditions or duplicate manifests
-      if (/master\.m3u8/i.test(existing.url)) {
-        return;
-      }
-      // If new one is master playlist, upgrade existing
-      if (isMaster) {
-        list[existingHlsIndex] = mediaItem;
-        schedulePersistTabMedia();
-        updateBadge(tabId, list.length);
-        chrome.tabs.get(tabId, (tab) => {
-          if (chrome.runtime.lastError || !tab) {
-            void chrome.runtime.lastError;
-            return;
-          }
-          const tabTitle = tab.title || "";
-          safeSendTabMessage(tabId, {
-            action: "NEW_MEDIA_DETECTED",
-            media: mediaItem,
-            tabTitle: tabTitle,
-            totalCount: list.length
-          }, tab.url || "");
-        });
-        return;
-      }
-      // Discard sub-renditions
-      if (isSubRendition) {
-        return;
-      }
-      // If same domain, don't duplicate HLS entries
-      try {
-        const urlHost = new URL(mediaItem.url).hostname;
-        const existHost = new URL(existing.url).hostname;
-        if (urlHost === existHost) {
-          return;
-        }
-      } catch (e) {}
-    }
-  }
-
-  // Deduplicate by URL without query params or exact URL
-  const exists = list.some(item => item.url === mediaItem.url ||
-    (item.url.split("?")[0] === mediaItem.url.split("?")[0] && item.type === mediaItem.type));
-
-  if (!exists) {
-    // If this is a master playlist, prioritize it at the start
-    const isMasterManifest = mediaItem.url.toLowerCase().includes("master.m3u8");
-    if (isMasterManifest) {
-      list.unshift(mediaItem);
-    } else {
-      list.push(mediaItem);
-    }
-    if (list.length > MAX_PERSISTED_ITEMS_PER_TAB) {
-      list.length = MAX_PERSISTED_ITEMS_PER_TAB;
-    }
+  const notifyTab = (item, replaceHls = false) => {
     schedulePersistTabMedia();
     updateBadge(tabId, list.length);
-
-    // Notify active content script on this tab so the floating panel can refresh
     chrome.tabs.get(tabId, (tab) => {
       if (chrome.runtime.lastError || !tab) {
         void chrome.runtime.lastError;
@@ -623,11 +580,81 @@ function addMediaForTab(tabId, mediaItem) {
       const tabTitle = tab.title || "";
       safeSendTabMessage(tabId, {
         action: "NEW_MEDIA_DETECTED",
-        media: mediaItem,
+        media: item,
+        replaceHls: replaceHls,
         tabTitle: tabTitle,
         totalCount: list.length
       }, tab.url || "");
     });
+  };
+
+  // Handle HLS manifests: identify master playlist vs sub-renditions vs NEW episode/video manifests
+  if (mediaItem.type === "hls") {
+    const newBase = getUrlBaseWithoutQuery(mediaItem.url);
+    const newDir = getUrlDirectoryPrefix(mediaItem.url);
+    let newPathOnly = "";
+    try {
+      newPathOnly = new URL(mediaItem.url).pathname;
+    } catch (e) {}
+
+    const isMaster = /(?:^|\/)(?:master|main)\.m3u8$/i.test(newPathOnly) || /master\.m3u8/i.test(mediaItem.url);
+    const isSubRendition =
+      !isMaster &&
+      (/\b(audio|tracks-a|tracks-v|sound|chunklist|sub|segment|subtitle|caption|vtt)\b/i.test(mediaItem.url) ||
+        /\/(144|240|360|480|540|720|1080|1440|2160)p?([/._-]|$)/i.test(newPathOnly) ||
+        mediaItem.url.includes("rendition"));
+
+    const existingHlsIndex = list.findIndex(item => item.type === "hls");
+    if (existingHlsIndex !== -1) {
+      const existing = list[existingHlsIndex];
+      const existBase = getUrlBaseWithoutQuery(existing.url);
+      const existDir = getUrlDirectoryPrefix(existing.url);
+      const existingIsMaster = /master\.m3u8/i.test(existing.url);
+
+      // Exact same manifest path already tracked -> ignore duplicate fetch
+      if (newBase === existBase) {
+        return;
+      }
+
+      // Discard sub-rendition variants (720p/audio/chunklist) when we already have an HLS manifest
+      if (isSubRendition) {
+        return;
+      }
+
+      // If existing is a master playlist and the new manifest sits under the exact same stream folder
+      // (e.g. /ep1/master.m3u8 -> /ep1/prog_index.m3u8 or /ep1/hd/index.m3u8), treat as a variant and skip.
+      if (!isMaster && existingIsMaster && newDir.startsWith(existDir)) {
+        return;
+      }
+
+      // Otherwise this is either:
+      //  - a master playlist upgrading a non-master, OR
+      //  - a NEW episode / new server / post-ad video manifest loaded on the same tab URL!
+      // Replace the old HLS entry and promote the new episode's manifest to index 0.
+      list.splice(existingHlsIndex, 1);
+      list.unshift(mediaItem);
+      if (list.length > MAX_PERSISTED_ITEMS_PER_TAB) {
+        list.length = MAX_PERSISTED_ITEMS_PER_TAB;
+      }
+      notifyTab(mediaItem, true);
+      return;
+    }
+
+    // Ignore orphan sub-rendition only if we already have nothing? No — keep if first manifest.
+  }
+
+  // Deduplicate by URL without query params or exact URL
+  const newBaseNoQuery = mediaItem.url.split("?")[0];
+  const exists = list.some(item => item.url === mediaItem.url ||
+    (item.url.split("?")[0] === newBaseNoQuery && item.type === mediaItem.type));
+
+  if (!exists) {
+    // Always place newest detected stream FIRST (index 0) so active video / post-ad / latest episode wins
+    list.unshift(mediaItem);
+    if (list.length > MAX_PERSISTED_ITEMS_PER_TAB) {
+      list.length = MAX_PERSISTED_ITEMS_PER_TAB;
+    }
+    notifyTab(mediaItem, mediaItem.type === "hls");
   }
 }
 
