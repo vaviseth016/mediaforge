@@ -57,7 +57,7 @@ _COMPLETED_STATES = frozenset({"completed", "skipped"})
 _URL_TEXT_RE = re.compile(r"(?:https?://[^\s<>\"']+|magnet:\?[^\s<>\"']+)", re.IGNORECASE)
 
 _PILL_WIDTH = 316
-_PILL_HEIGHT = 50
+_PILL_HEIGHT = 52
 _DRAWER_WIDTH = 384
 _DRAWER_MIN_HEIGHT = 176
 _DRAWER_MAX_HEIGHT = 390
@@ -478,9 +478,10 @@ class MiniProgressWidget(QWidget):
         # ── Compact Pill Bar ──────────────────────────────────────────────
         self._pill_container = QWidget(self._card)
         self._pill_container.setObjectName("MiniPillBar")
+        self._pill_container.setFixedHeight(_PILL_HEIGHT - 8)
         self._pill_container.setCursor(Qt.CursorShape.OpenHandCursor)
         pill_outer = QVBoxLayout(self._pill_container)
-        pill_outer.setContentsMargins(12, 8, 8, 5)
+        pill_outer.setContentsMargins(12, 7, 8, 6)
         pill_outer.setSpacing(5)
 
         pill_row = QHBoxLayout()
@@ -606,6 +607,7 @@ class MiniProgressWidget(QWidget):
         # Scrollable rows list
         self._scroll = QScrollArea(self._drawer_container)
         self._scroll.setObjectName("MiniScroll")
+        self._scroll.setMinimumHeight(0)
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -704,7 +706,7 @@ class MiniProgressWidget(QWidget):
         border_rule = (
             f"2px dashed {c.accent}" if self._drag_highlight else f"1px solid {c.border_strong}"
         )
-        card_radius = "12px" if self._expanded else "18px"
+        card_radius = "12px" if self._expanded else "14px"
         self.setStyleSheet(
             f"""
             QFrame#MiniCard {{
@@ -768,7 +770,9 @@ class MiniProgressWidget(QWidget):
                 color: {c.text};
                 border: 1px solid {c.border_strong};
                 border-radius: 6px;
-                padding: 4px 10px;
+                min-height: 24px;
+                max-height: 28px;
+                padding: 3px 10px;
                 font-size: 11px;
                 font-weight: 600;
             }}
@@ -780,7 +784,9 @@ class MiniProgressWidget(QWidget):
                 color: {c.danger};
                 border: 1px solid {c.danger_border};
                 border-radius: 6px;
-                padding: 4px 10px;
+                min-height: 24px;
+                max-height: 28px;
+                padding: 3px 10px;
                 font-size: 11px;
                 font-weight: 600;
             }}
@@ -964,14 +970,14 @@ class MiniProgressWidget(QWidget):
                 )
             else:
                 summary = tr("{failed} failed", failed=len(failed))
-            self._pill_label.setText(f"⚠ {summary}")
+            self._pill_label.setText(summary)
             self._drawer_title.setText(tr("Action Needed"))
             self._drawer_subtitle.setText(summary)
         elif completed and self._had_active_session:
             self._completion_banner_active = True
             pill_bar_color = colors.success
             summary = tr("{count} completed", count=len(completed))
-            self._pill_label.setText(f"✓ {summary}")
+            self._pill_label.setText(summary)
             self._drawer_title.setText(tr("Downloads Complete"))
             self._drawer_subtitle.setText(summary)
             # Start auto-hide countdown on clean transition from active -> all done
@@ -1152,7 +1158,7 @@ class MiniProgressWidget(QWidget):
 
     def _position_initial(self) -> None:
         size = self._desired_size()
-        self.resize(size)
+        self.setFixedSize(size)
         screens = self._available_screen_rects()
         if self._saved_position is not None:
             target = clamp_point_to_screens(self._saved_position, size, screens)
@@ -1182,8 +1188,10 @@ class MiniProgressWidget(QWidget):
         anchor_right: int | None = None,
     ) -> None:
         new_size = self._desired_size()
-        self.setFixedWidth(new_size.width())
-        self.resize(new_size)
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
+        self.setFixedSize(new_size)
         if initial or not self._has_positioned:
             self._position_initial()
             return

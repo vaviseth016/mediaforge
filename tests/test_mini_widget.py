@@ -129,11 +129,21 @@ def test_mini_widget_10_files_pill_drawer_sorting_and_controls(qt_app: QApplicat
     # Expand drawer and verify all 10 rows sorted (downloading first, completed last)
     widget.set_expanded(True)
     assert widget.is_expanded is True
+    assert widget.height() >= 176
     assert len(widget._rows) == 10
     first_widget = widget._rows_layout.itemAt(0).widget()
     last_row_widget = widget._rows_layout.itemAt(9).widget()
     assert getattr(first_widget, "job_id", "").startswith("dl-")
     assert getattr(last_row_widget, "job_id", "") == "done-1"
+
+    # Collapse back to compact pill and verify exact compact pill height (no leftover drawer height)
+    widget.set_expanded(False)
+    assert widget.is_expanded is False
+    assert widget.height() <= 56
+    assert widget.width() == 316
+
+    # Re-expand to verify per-row buttons
+    widget.set_expanded(True)
 
     # Per-row signals work cleanly
     paused_ids: list[str] = []
