@@ -420,7 +420,11 @@ def apply_theme(app: QApplication, preference: str) -> str:
         for widget in app.topLevelWidgets():
             if hasattr(widget, "refresh_icons"):
                 widget.refresh_icons()
-            if widget.isWindow() and not isinstance(widget, QDialog):
+            if (
+                widget.isWindow()
+                and not isinstance(widget, QDialog)
+                and not bool(widget.windowFlags() & Qt.WindowType.FramelessWindowHint)
+            ):
                 enable_mica_backdrop(widget, dark=is_dark)
     except Exception:
         pass

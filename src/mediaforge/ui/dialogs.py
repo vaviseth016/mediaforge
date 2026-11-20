@@ -9,6 +9,7 @@ from typing import Any
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -434,6 +435,13 @@ class DownloadConfirmDialog(FluentContentDialog):
 
         self.content_layout.addLayout(form, 1)
 
+        # Rapid-batch convenience: allow auto-starting subsequent links for 5 minutes
+        self.auto_accept_checkbox = QCheckBox(
+            tr("Auto-start next downloads for 5 minutes (skip this confirmation popup)")
+        )
+        self.auto_accept_checkbox.setChecked(False)
+        self.content_layout.addWidget(self.auto_accept_checkbox)
+
         # Custom Action Buttons: Start Download (Enter), Download Later, Cancel (Esc)
         button_row = QHBoxLayout()
         button_row.setSpacing(10)
@@ -528,6 +536,10 @@ class DownloadConfirmDialog(FluentContentDialog):
     def expected_checksum(self) -> str | None:
         val = self.checksum_edit.text().strip()
         return val or None
+
+    @property
+    def auto_accept_batch_minutes(self) -> int:
+        return 5 if self.auto_accept_checkbox.isChecked() else 0
 
     @staticmethod
     def resolve_category_directory(

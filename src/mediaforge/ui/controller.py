@@ -223,6 +223,7 @@ class ApplicationController(QObject):
         self._diagnostics: EnvironmentDiagnostics | None = None
         self._max_concurrent_downloads = max(1, int(settings.concurrent_downloads))
         self._worker_threads: list[tuple[int, threading.Thread]] = []
+        self._confirm_bypass_until: float = 0.0
         self._apply_debug_logging(bool(getattr(settings, "debug_logging", False)))
         self._wire_ui()
         self._restore_queue()
@@ -241,6 +242,7 @@ class ApplicationController(QObject):
         self.clipboard_monitor.url_detected.connect(self._handle_clipboard_url)
 
         # Setup System Tray Manager (runs in background like IDM)
+        from mediaforge.ui.mini_widget import MiniProgressWidget
         from mediaforge.ui.tray import SystemTrayManager
 
         app_icon = self.window.windowIcon()
@@ -250,6 +252,43 @@ class ApplicationController(QObject):
         self.tray_manager.pause_all_requested.connect(self.pause_all)
         self.tray_manager.resume_all_requested.connect(self.resume_all)
         self.tray_manager.quit_requested.connect(self.quit_application)
+
+        # Setup single lightweight Mini Floating Progress Widget (2026 Fluent Pill <-> Drawer)
+        saved_mini_pos = (
+            (int(settings.mini_widget_x), int(settings.mini_widget_y))
+            if settings.mini_widget_x is not None and settings.mini_widget_y is not None
+            else None
+        )
+        mini_mode = (
+            "off"
+            if os.environ.get("MEDIAFORGE_SMOKE_TEST") == "1"
+            else str(getattr(settings, "mini_widget_mode", "auto") or "auto")
+        )
+        self.mini_widget = MiniProgressWidget(
+            mode=mini_mode,
+            saved_position=saved_mini_pos,
+        )
+        self.mini_widget.pause_job_requested.connect(self.pause_job)
+        self.mini_widget.resume_job_requested.connect(self.resume_job)
+        self.mini_widget.cancel_job_requested.connect(self.cancel_job)
+        self.mini_widget.retry_job_requested.connect(self.retry_job)
+        self.mini_widget.pause_all_requested.connect(self.pause_all)
+        self.mini_widget.resume_all_requested.connect(self.resume_all)
+        self.mini_widget.retry_failed_requested.connect(self.retry_failed_jobs)
+        self.mini_widget.open_file_requested.connect(self._handle_mini_open_file)
+        self.mini_widget.open_folder_requested.connect(self._handle_mini_open_folder)
+        self.mini_widget.open_main_window_requested.connect(self._handle_mini_open_main_window)
+        self.mini_widget.urls_dropped.connect(self._handle_mini_urls_dropped)
+        self.mini_widget.position_changed.connect(self._handle_mini_position_changed)
+        if hasattr(self.window, "visibility_changed"):
+            self.window.visibility_changed.connect(self.mini_widget.set_main_window_visible)
+        self.tray_manager.mini_widget_toggle_requested.connect(
+            self.mini_widget.toggle_manual_visibility
+        )
+        self.mini_widget.set_main_window_visible(
+            self.window.isVisible() and not self.window.isMinimized()
+        )
+        self.mini_widget.update_jobs([_queue_snapshot(job) for job in self.queue.list_jobs()])
 
         # Live Windows 11 system theme listener (reacts instantly when user toggles Light/Dark in Windows Settings)
         try:
@@ -1498,6 +1537,9 @@ class ApplicationController(QObject):
         """Cleanly quit the application from system tray menu."""
         if hasattr(self, "tray_manager") and self.tray_manager:
             self.tray_manager.hide()
+        if hasattr(self, "mini_widget") and self.mini_widget is not None:
+            with suppress(Exception):
+                self.mini_widget.close()
         self.window.force_quit()
 
     @Slot(str)
@@ -1620,6 +1662,8 @@ class ApplicationController(QObject):
     def refresh_queue(self) -> None:
         snapshots = [_queue_snapshot(job) for job in self.queue.list_jobs()]
         self.window.queue_page.set_jobs(snapshots)
+        if hasattr(self, "mini_widget") and self.mini_widget is not None:
+            self.mini_widget.update_jobs(snapshots)
         # Update CommandBar Status Display and Navigation Badge dynamically
         active_all = [s for s in snapshots if s.get("state") in ("downloading", "queued", "preparing")]
         if hasattr(self.window, "set_queue_badge"):
@@ -1785,6 +1829,8 @@ class ApplicationController(QObject):
                 )
             self._apply_debug_logging(bool(self.settings.debug_logging))
             self._sync_download_workers(self.settings.concurrent_downloads)
+            if hasattr(self, "mini_widget") and self.mini_widget is not None:
+                self.mini_widget.set_mode(str(getattr(self.settings, "mini_widget_mode", "auto")))
             try:
                 set_autostart_enabled(self.settings.start_with_windows)
             except Exception as exc:
@@ -2195,6 +2241,9 @@ class ApplicationController(QObject):
             self.clipboard_monitor.enabled = False
         if hasattr(self, "tray_manager") and self.tray_manager:
             self.tray_manager.hide()
+        if hasattr(self, "mini_widget") and self.mini_widget is not None:
+            with suppress(Exception):
+                self.mini_widget.close()
         if not any(thread.is_alive() for _idx, thread in self._worker_threads):
             self.database.close()
 
@@ -2262,7 +2311,8 @@ class ApplicationController(QObject):
             title = str(payload.get("title") or payload.get("display_title") or url)
             self.window.set_status(f"Received stream from browser: {title}", 5000)
         else:
-            if getattr(self.settings, "confirm_downloads", True):
+            skip_confirm_active = time.monotonic() < getattr(self, "_confirm_bypass_until", 0.0)
+            if getattr(self.settings, "confirm_downloads", True) and not skip_confirm_active:
                 if not is_background:
                     self.window.raise_()
                     self.window.activateWindow()
@@ -2303,6 +2353,11 @@ class ApplicationController(QObject):
                     if not is_background:
                         self.window.set_status(tr("Download cancelled"), 3000)
                     return
+
+                if dialog.action == "start" and dialog.auto_accept_batch_minutes > 0:
+                    self._confirm_bypass_until = (
+                        time.monotonic() + float(dialog.auto_accept_batch_minutes) * 60.0
+                    )
 
                 chosen_title = dialog.file_name or initial_title
                 chosen_dir = dialog.target_directory
@@ -2353,8 +2408,23 @@ class ApplicationController(QObject):
                         self.notify(tr("Added to Queue (Paused)"), chosen_title, is_error=False)
                 return
 
-            options = self._download_options(payload)
-            title = str(payload.get("title") or payload.get("display_title") or url)
+            payload_copy = dict(payload)
+            title = str(payload_copy.get("title") or payload_copy.get("display_title") or url)
+            if getattr(self.settings, "category_routing_enabled", True) and not payload_copy.get(
+                "output_directory"
+            ):
+                from mediaforge.services.automation import CategoryRouter
+
+                routed_dir = CategoryRouter.resolve_directory(
+                    Path(self.settings.download_directory),
+                    title,
+                    url,
+                    enabled=True,
+                )
+                with suppress(OSError):
+                    routed_dir.mkdir(parents=True, exist_ok=True)
+                payload_copy["output_directory"] = str(routed_dir)
+            options = self._download_options(payload_copy)
             request = DownloadRequest(
                 url=url,
                 options=options,
@@ -2374,6 +2444,85 @@ class ApplicationController(QObject):
             else:
                 self.window.show_page("queue")
                 self.window.set_status(f"Added browser download: {title}{format_info}", 5000)
+
+    @Slot()
+    def retry_failed_jobs(self) -> None:
+        """Retry every failed job currently in the download queue (one-click from Mini Widget)."""
+        retried = 0
+        for job in list(self.queue.list_jobs()):
+            if job.state is JobState.FAILED:
+                self.retry_job(str(job.job_id))
+                retried += 1
+        if retried:
+            self.window.set_status(tr("Retrying {count} failed download(s)", count=retried), 4000)
+
+    @Slot(str)
+    def _handle_mini_open_file(self, path_str: str) -> None:
+        if not path_str:
+            return
+        target = Path(path_str)
+        if target.exists():
+            open_file(target)
+        else:
+            open_directory(
+                target.parent if target.parent.exists() else Path(self.settings.download_directory)
+            )
+
+    @Slot(str)
+    def _handle_mini_open_folder(self, path_str: str) -> None:
+        if path_str:
+            target = Path(path_str)
+            folder = target if target.is_dir() else target.parent
+            if folder.exists():
+                open_directory(folder)
+                return
+        open_directory(Path(self.settings.download_directory))
+
+    @Slot()
+    def _handle_mini_open_main_window(self) -> None:
+        self.window.showNormal()
+        self.window.raise_()
+        self.window.activateWindow()
+        self.window.show_page("queue")
+
+    @Slot(list)
+    def _handle_mini_urls_dropped(self, urls: list[str]) -> None:
+        """Queue valid URLs dropped directly onto the Mini Floating Progress Widget."""
+        added = 0
+        for raw_url in urls:
+            try:
+                cleaned = validate_media_url(str(raw_url))
+            except Exception as exc:
+                self.logger.debug("Ignoring invalid dropped URL %r: %s", raw_url, exc)
+                continue
+            payload: dict[str, Any] = {"url": cleaned}
+            if getattr(self.settings, "category_routing_enabled", True):
+                from mediaforge.services.automation import CategoryRouter
+
+                routed_dir = CategoryRouter.resolve_directory(
+                    Path(self.settings.download_directory),
+                    "",
+                    cleaned,
+                    enabled=True,
+                )
+                with suppress(OSError):
+                    routed_dir.mkdir(parents=True, exist_ok=True)
+                payload["output_directory"] = str(routed_dir)
+            options = self._download_options(payload)
+            request = DownloadRequest(url=cleaned, options=options)
+            self.queue.add(DownloadJob(request))
+            added += 1
+        if added:
+            self.window.set_status(tr("Queued {count} dropped link(s)", count=added), 4000)
+
+    @Slot(int, int)
+    def _handle_mini_position_changed(self, x: int, y: int) -> None:
+        """Persist dragged Mini Floating Progress Widget coordinates across restarts."""
+        try:
+            self.settings = self.settings.with_updates(mini_widget_x=int(x), mini_widget_y=int(y))
+            self.settings_store.save(self.settings)
+        except Exception as exc:
+            self.logger.debug("Could not persist mini widget position: %s", exc)
 
     @Slot(str)
     def _handle_clipboard_url(self, url: str) -> None:

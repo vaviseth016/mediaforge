@@ -22,6 +22,7 @@ class SystemTrayManager(QObject):
     """Manages the Windows taskbar notification area (system tray) icon and menu."""
 
     open_requested = Signal()
+    mini_widget_toggle_requested = Signal()
     pause_all_requested = Signal()
     resume_all_requested = Signal()
     settings_requested = Signal()
@@ -70,6 +71,10 @@ class SystemTrayManager(QObject):
         self.open_action.setFont(font)
         self.open_action.triggered.connect(self._on_open_clicked)
         menu.addAction(self.open_action)
+
+        self.mini_widget_action = QAction(tr("Toggle Mini Progress Widget"), menu)
+        self.mini_widget_action.triggered.connect(self.mini_widget_toggle_requested.emit)
+        menu.addAction(self.mini_widget_action)
 
         menu.addSeparator()
 

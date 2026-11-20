@@ -102,6 +102,7 @@ class MainWindow(QMainWindow):
 
     closing = Signal()
     quick_paste_requested = Signal()
+    visibility_changed = Signal(bool)
 
     def __init__(self, icon_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -148,11 +149,13 @@ class MainWindow(QMainWindow):
         self.show_page("home")
 
     def showEvent(self, event: object) -> None:
-        super().showEvent(event)
+        super().showEvent(event)  # type: ignore[arg-type]
         app = QApplication.instance()
         resolved = str((app.property("resolvedTheme") if app else "") or "dark").lower()
         is_dark = resolved in ("dark", "windows_dark", "night")
         enable_mica_backdrop(self, dark=is_dark)
+        if not self.isMinimized():
+            self.visibility_changed.emit(True)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -444,14 +447,19 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.quit()
 
+    def hideEvent(self, event: object) -> None:
+        super().hideEvent(event)  # type: ignore[arg-type]
+        self.visibility_changed.emit(False)
+
     def changeEvent(self, event: QEvent) -> None:
-        if (
-            event.type() == QEvent.Type.WindowStateChange
-            and self.isMinimized()
-            and getattr(self, "minimize_to_tray", True)
-            and getattr(self, "_tray_active", False)
-        ):
-            self.hide()
+        if event.type() == QEvent.Type.WindowStateChange:
+            if (
+                self.isMinimized()
+                and getattr(self, "minimize_to_tray", True)
+                and getattr(self, "_tray_active", False)
+            ):
+                self.hide()
+            self.visibility_changed.emit(self.isVisible() and not self.isMinimized())
         super().changeEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:

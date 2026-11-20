@@ -145,6 +145,13 @@ class SettingsPage(QWidget):
         self.notifications = ToggleSwitch()
         self.remember_window = ToggleSwitch()
         self.close_to_tray = ToggleSwitch()
+        self.mini_widget_mode = self._combo(
+            [
+                ("Auto (When Minimized / Tray)", "auto"),
+                ("Always Show (Floating Dock)", "always"),
+                ("Off", "off"),
+            ]
+        )
         self.start_with_windows = ToggleSwitch()
         if not is_autostart_supported():
             self.start_with_windows.setEnabled(False)
@@ -183,6 +190,12 @@ class SettingsPage(QWidget):
                 badge=self.ext_status_badge,
             ),
             SettingsCard(tr("System Tray"), tr("Keep MediaForge running in system tray notification area"), self.close_to_tray, icon_name="settings"),
+            SettingsCard(
+                tr("Mini Floating Progress"),
+                tr("Compact always-on-top floating pill & drawer for live download progress and drag-and-drop links"),
+                self.mini_widget_mode,
+                icon_name="queue",
+            ),
             SettingsCard(tr("Windows Startup"), tr("Launch MediaForge in background when Windows starts"), self.start_with_windows, icon_name="settings"),
             SettingsCard(tr("Desktop Notifications"), tr("Show Windows action center notifications upon completion"), self.notifications, icon_name="intake"),
             SettingsCard(tr("Window Geometry"), tr("Remember window size, splitters, and position across restarts"), self.remember_window, icon_name="settings"),
@@ -491,6 +504,7 @@ class SettingsPage(QWidget):
         self.notifications.setChecked(bool(_value(settings, "notifications_enabled", True)))
         self.remember_window.setChecked(bool(_value(settings, "remember_window_position", True)))
         self.close_to_tray.setChecked(bool(_value(settings, "close_to_tray", True)))
+        self._set_combo(self.mini_widget_mode, _value(settings, "mini_widget_mode", "auto"))
         self.start_with_windows.setChecked(bool(_value(settings, "start_with_windows", False)))
         self.download_folder.setText(str(_value(settings, "download_directory", "")))
         self._set_combo(self.default_quality, _value(settings, "default_quality", "best"))
@@ -553,6 +567,7 @@ class SettingsPage(QWidget):
             "notifications_enabled": self.notifications.isChecked(),
             "remember_window_position": self.remember_window.isChecked(),
             "close_to_tray": self.close_to_tray.isChecked(),
+            "mini_widget_mode": self.mini_widget_mode.currentData() or "auto",
             "start_with_windows": self.start_with_windows.isChecked(),
             "download_directory": self.download_folder.text().strip(),
             "default_quality": self.default_quality.currentData(),

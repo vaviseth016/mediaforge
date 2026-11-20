@@ -26,6 +26,7 @@ _LEGACY_THEME_MIGRATIONS: dict[str, str] = {
     "fluent_dark": "windows_dark",
 }
 _LAUNCH_BEHAVIORS = frozenset({"normal", "minimized", "tray"})
+_MINI_WIDGET_MODES = frozenset({"auto", "always", "off"})
 _CONTAINERS = frozenset(
     {"source", "auto", "mp4", "mkv", "webm", "mp3", "m4a", "flac", "opus", "wav", "aac"}
 )
@@ -139,6 +140,9 @@ class Settings:
     window_x: int | None = None
     window_y: int | None = None
     window_maximized: bool = False
+    mini_widget_mode: str = "auto"
+    mini_widget_x: int | None = None
+    mini_widget_y: int | None = None
 
     # Unknown keys are retained to make read-modify-write forward compatible.
     _extra: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -163,6 +167,7 @@ class Settings:
         _require_nonempty("language", self.language)
         _require_choice("theme", self.theme, _THEMES)
         _require_choice("launch_behavior", self.launch_behavior, _LAUNCH_BEHAVIORS)
+        _require_choice("mini_widget_mode", self.mini_widget_mode, _MINI_WIDGET_MODES)
         _require_nonempty("download_directory", self.download_directory)
         _require_nonempty("default_quality", self.default_quality)
         _require_choice("default_container", self.default_container, _CONTAINERS)
@@ -226,7 +231,7 @@ class Settings:
                 raise SettingsError(f"Setting '{name}' must be text or null.")
         if self.browser_cookies is not None:
             _require_choice("browser_cookies", self.browser_cookies.lower(), _BROWSER_NAMES)
-        for name in ("window_x", "window_y"):
+        for name in ("window_x", "window_y", "mini_widget_x", "mini_widget_y"):
             value = getattr(self, name)
             if value is not None and type(value) is not int:
                 raise SettingsError(f"Setting '{name}' must be an integer or null.")
