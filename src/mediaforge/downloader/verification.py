@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .errors import DownloaderError, ErrorCategory
+
+_LOGGER = logging.getLogger(__name__)
+
+_AUDIO_COMPAT_CONTAINERS = frozenset({".mp4", ".m4v", ".mov", ".mkv"})
+_WINDOWS_NATIVE_AUDIO_CODECS = frozenset({"aac", "mp3"})
 
 _MEDIA_EXTENSIONS = frozenset(
     {
@@ -136,14 +144,219 @@ def verify_output_files(
     return VerificationResult(tuple(normalized), total_size, probed, checksums)
 
 
-def _find_ffprobe(ffmpeg_location: Path | None) -> str | None:
+def _find_tool_binary(binary_name: str, ffmpeg_location: Path | None) -> str | None:
+    exe_name = f"{binary_name}.exe" if os.name == "nt" else binary_name
     if ffmpeg_location is not None:
         location = ffmpeg_location.expanduser().resolve(strict=False)
         directory = location if location.is_dir() else location.parent
-        candidate = directory / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        candidate = directory / exe_name
         if candidate.is_file():
             return str(candidate)
-    return shutil.which("ffprobe")
+        if location.is_file() and location.stem.casefold() == binary_name.casefold():
+            return str(location)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        for cand in (
+            exe_dir / "tools" / exe_name,
+            exe_dir / exe_name,
+            exe_dir / "_internal" / "tools" / exe_name,
+        ):
+            if cand.is_file():
+                return str(cand)
+    return shutil.which(binary_name)
+
+
+def _find_ffprobe(ffmpeg_location: Path | None) -> str | None:
+    return _find_tool_binary("ffprobe", ffmpeg_location)
+
+
+def _find_ffmpeg_binary(ffmpeg_location: Path | None) -> str | None:
+    return _find_tool_binary("ffmpeg", ffmpeg_location)
+
+
+def _windows_hidden_subprocess_kwargs() -> dict[str, object]:
+    if os.name != "nt":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+    return {
+        "startupinfo": startupinfo,
+        "creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+
+
+def ensure_windows_compatible_audio(
+    path: Path,
+    *,
+    ffmpeg_location: Path | None = None,
+) -> bool:
+    """Convert non-Windows-native audio tracks (e.g. Opus/Vorbis/AC-3/E-AC-3/FLAC) inside
+    MP4/M4V/MOV/MKV video files to AAC while copying video streams losslessly (``-c:v copy``).
+
+    Fresh Windows 11 builds (including 24H2+) do not natively play Opus or AC-3 audio inside
+    MP4/MKV in Windows Media Player / Movies & TV. When the audio stream is already AAC or MP3
+    this probe completes in ~15 ms with zero transcoding. Returns ``True`` if audio was converted.
+    """
+    if not path.is_file():
+        return False
+    suffix = path.suffix.casefold()
+    if suffix not in _AUDIO_COMPAT_CONTAINERS:
+        return False
+
+    ffprobe = _find_ffprobe(ffmpeg_location)
+    ffmpeg = _find_ffmpeg_binary(ffmpeg_location)
+    if not ffprobe or not ffmpeg:
+        return False
+
+    sub_kwargs = _windows_hidden_subprocess_kwargs()
+    try:
+        probe = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=codec_name,channels",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=15,
+            **sub_kwargs,  # type: ignore[arg-type]
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if probe.returncode != 0:
+        return False
+
+    try:
+        doc = json.loads(probe.stdout or "{}")
+        streams = doc.get("streams", [])
+    except (AttributeError, json.JSONDecodeError):
+        return False
+    if not streams:
+        return False
+
+    codecs = [
+        str(s.get("codec_name") or "").strip().casefold()
+        for s in streams
+        if isinstance(s, dict)
+    ]
+    if not codecs or all(c in _WINDOWS_NATIVE_AUDIO_CODECS for c in codecs):
+        return False
+
+    max_channels = max(
+        (int(s.get("channels") or 2) for s in streams if isinstance(s, dict)),
+        default=2,
+    )
+    bitrate = "256k" if max_channels > 2 else "192k"
+    temp_path = path.with_name(f"{path.stem}.mf_aac_tmp{path.suffix}")
+
+    if suffix == ".mkv":
+        commands = [
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                bitrate,
+                str(temp_path),
+            ],
+        ]
+    else:
+        commands = [
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-map",
+                "0:s?",
+                "-c:v",
+                "copy",
+                "-c:s",
+                "mov_text",
+                "-c:a",
+                "aac",
+                "-b:a",
+                bitrate,
+                "-movflags",
+                "+faststart",
+                str(temp_path),
+            ],
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                bitrate,
+                "-movflags",
+                "+faststart",
+                str(temp_path),
+            ],
+        ]
+
+    try:
+        for cmd in commands:
+            with suppress(OSError):
+                if temp_path.exists():
+                    temp_path.unlink()
+            try:
+                completed = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                    timeout=300,
+                    **sub_kwargs,  # type: ignore[arg-type]
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if completed.returncode == 0 and temp_path.is_file() and temp_path.stat().st_size > 0:
+                os.replace(temp_path, path)
+                _LOGGER.info(
+                    "Converted audio (%s -> aac) in %s for universal Windows playback",
+                    ",".join(codecs),
+                    path.name,
+                )
+                return True
+    finally:
+        with suppress(OSError):
+            if temp_path.exists():
+                temp_path.unlink()
+    return False
 
 
 def _verify_media_file(ffprobe: str, path: Path) -> None:
@@ -204,6 +417,7 @@ def _verification_error(detail: str) -> DownloaderError:
 __all__ = [
     "VerificationResult",
     "compute_file_checksum",
+    "ensure_windows_compatible_audio",
     "verify_file_checksum",
     "verify_output_files",
 ]

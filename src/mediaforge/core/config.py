@@ -101,7 +101,7 @@ class Settings:
     post_queue_action: str = "none"
 
     # Video and audio
-    preferred_video_codecs: tuple[str, ...] = ("av1", "vp9", "h264")
+    preferred_video_codecs: tuple[str, ...] = ("best",)
     hdr_preference: str = "auto"
     preferred_audio_format: str = "best"
     audio_bitrate: int = 192

@@ -124,12 +124,8 @@ def detect_tool(
         executable = (
             str(override_path.resolve()) if override_path.is_file() else shutil.which(str(override))
         )
-    if executable is None:
-        for candidate in candidates or (name,):
-            if resolved := shutil.which(candidate):
-                executable = resolved
-                break
-    if executable is None:
+
+    def _find_bundled() -> str | None:
         exe_dir = Path(sys.executable).resolve().parent
         tool_dirs = [exe_dir / "tools", exe_dir, exe_dir / "_internal" / "tools"]
         meipass = getattr(sys, "_MEIPASS", None)
@@ -141,10 +137,21 @@ def detect_tool(
             for tdir in tool_dirs:
                 cand_path = tdir / candidate
                 if cand_path.is_file():
-                    executable = str(cand_path.resolve())
-                    break
-            if executable is not None:
+                    return str(cand_path.resolve())
+        return None
+
+    # When installed/frozen, prefer MediaForge's own tested bundled tools (ffmpeg 9.x full, ffprobe,
+    # aria2c, node) over potentially stale external tools on the system PATH unless overridden in Settings.
+    if executable is None and getattr(sys, "frozen", False):
+        executable = _find_bundled()
+
+    if executable is None:
+        for candidate in candidates or (name,):
+            if resolved := shutil.which(candidate):
+                executable = resolved
                 break
+    if executable is None:
+        executable = _find_bundled()
     if executable is None:
         return ToolDiagnostic(name=name, available=False, error="Not found on PATH")
 

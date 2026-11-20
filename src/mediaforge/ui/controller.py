@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -1408,11 +1409,32 @@ class ApplicationController(QObject):
         if format_id:
             fid = str(format_id).strip()
             if fid.lower() in ("bestaudio", "audio"):
-                custom_format_selector = "bestaudio/best"
-            elif fid.isdigit():
+                custom_format_selector = "bestaudio[acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio/best"
+            elif re.fullmatch(r"[A-Za-z0-9._-]+", fid):
                 max_h = quality.max_height
                 h_filter = f"[height<={max_h}]" if max_h else ""
-                custom_format_selector = f"{fid}+bestaudio/bestvideo*{h_filter}+bestaudio/best{h_filter}"
+                # Prefer Windows-native AAC/M4A audio (acodec^=mp4a / ext=m4a) over Opus so merged
+                # MP4/MKV videos play with audible sound out-of-the-box on fresh Windows 11 PCs.
+                if container is VideoContainer.WEBM:
+                    custom_format_selector = (
+                        f"{fid}+bestaudio[ext=webm]"
+                        f"/{fid}+bestaudio"
+                        f"/{fid}"
+                        f"/bestvideo*{h_filter}+bestaudio[ext=webm]"
+                        f"/bestvideo*{h_filter}+bestaudio"
+                        f"/best{h_filter}"
+                    )
+                else:
+                    custom_format_selector = (
+                        f"{fid}+bestaudio[acodec^=mp4a]"
+                        f"/{fid}+bestaudio[ext=m4a]"
+                        f"/{fid}+bestaudio"
+                        f"/{fid}"
+                        f"/bestvideo*{h_filter}+bestaudio[acodec^=mp4a]"
+                        f"/bestvideo*{h_filter}+bestaudio[ext=m4a]"
+                        f"/bestvideo*{h_filter}+bestaudio"
+                        f"/best{h_filter}"
+                    )
 
         return DownloadOptions(
             output_directory=output_directory,
@@ -2552,8 +2574,41 @@ def _parse_rate_limit(value: str | None) -> int | None:
     return result
 
 
+def _find_bundled_tool(exe_name: str, *, include_dev_packaging: bool = True) -> str | None:
+    """Locate a bundled tool executable shipped beside MediaForge.exe."""
+    candidates = [
+        Path(sys.executable).parent / "tools" / exe_name,
+        Path(sys.executable).parent / exe_name,
+        Path(sys.executable).parent / "_internal" / "tools" / exe_name,
+        Path(sys.executable).parent / "_internal" / exe_name,
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.extend(
+            [
+                Path(meipass) / "tools" / exe_name,
+                Path(meipass) / exe_name,
+            ]
+        )
+    if include_dev_packaging:
+        candidates.append(
+            Path(__file__).resolve().parent.parent.parent.parent / "packaging" / "tools" / exe_name
+        )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return None
+
+
 def _find_aria2c(environ: Mapping[str, str] | None = None) -> str | None:
-    """Find aria2c on PATH, in bounded Windows package-manager locations, or adjacent to app."""
+    """Find aria2c: bundled tools first when frozen, else PATH / WinGet / bundled fallback."""
+
+    if (
+        environ is None
+        and getattr(sys, "frozen", False)
+        and (bundled := _find_bundled_tool("aria2c.exe", include_dev_packaging=False))
+    ):
+        return bundled
 
     env = os.environ if environ is None else environ
     if resolved := shutil.which("aria2c", path=env.get("PATH")):
@@ -2575,30 +2630,18 @@ def _find_aria2c(environ: Mapping[str, str] | None = None) -> str | None:
                 if executable is not None and executable.is_file():
                     return str(executable.resolve())
 
-    candidates = [
-        Path(sys.executable).parent / "aria2c.exe",
-        Path(sys.executable).parent / "tools" / "aria2c.exe",
-        Path(sys.executable).parent / "_internal" / "aria2c.exe",
-        Path(sys.executable).parent / "_internal" / "tools" / "aria2c.exe",
-    ]
-    if hasattr(sys, "_MEIPASS"):
-        candidates.extend([
-            Path(sys._MEIPASS) / "aria2c.exe",
-            Path(sys._MEIPASS) / "tools" / "aria2c.exe",
-        ])
-    if environ is None:
-        candidates.append(
-            Path(__file__).resolve().parent.parent.parent.parent / "packaging" / "tools" / "aria2c.exe"
-        )
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate.resolve())
-
-    return None
+    return _find_bundled_tool("aria2c.exe", include_dev_packaging=(environ is None))
 
 
 def _find_ffmpeg(environ: Mapping[str, str] | None = None) -> str | None:
-    """Find ffmpeg on PATH, in common Windows locations, or adjacent to app."""
+    """Find ffmpeg: bundled tools first when frozen, else PATH / WinGet / bundled fallback."""
+
+    if (
+        environ is None
+        and getattr(sys, "frozen", False)
+        and (bundled := _find_bundled_tool("ffmpeg.exe", include_dev_packaging=False))
+    ):
+        return bundled
 
     env = os.environ if environ is None else environ
     if resolved := shutil.which("ffmpeg", path=env.get("PATH")):
@@ -2620,26 +2663,7 @@ def _find_ffmpeg(environ: Mapping[str, str] | None = None) -> str | None:
                 if executable is not None and executable.is_file():
                     return str(executable.resolve())
 
-    candidates = [
-        Path(sys.executable).parent / "ffmpeg.exe",
-        Path(sys.executable).parent / "tools" / "ffmpeg.exe",
-        Path(sys.executable).parent / "_internal" / "ffmpeg.exe",
-        Path(sys.executable).parent / "_internal" / "tools" / "ffmpeg.exe",
-    ]
-    if hasattr(sys, "_MEIPASS"):
-        candidates.extend([
-            Path(sys._MEIPASS) / "ffmpeg.exe",
-            Path(sys._MEIPASS) / "tools" / "ffmpeg.exe",
-        ])
-    if environ is None:
-        candidates.append(
-            Path(__file__).resolve().parent.parent.parent.parent / "packaging" / "tools" / "ffmpeg.exe"
-        )
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate.resolve())
-
-    return None
+    return _find_bundled_tool("ffmpeg.exe", include_dev_packaging=(environ is None))
 
 
 def _youtube_profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:

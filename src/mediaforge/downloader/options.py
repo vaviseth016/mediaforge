@@ -262,10 +262,38 @@ def _apply_extra_ytdlp_args(result: dict[str, Any], raw_args: tuple[str, ...]) -
 def detect_javascript_runtime() -> tuple[str, str] | None:
     """Return the first supported local JavaScript runtime for yt-dlp.
 
-    Checks PATH first (Deno -> Node -> Bun -> QuickJS), then falls back to bundled
-    ``node.exe`` inside MediaForge's portable/frozen ``tools/`` directory and standard
-    Windows Node.js installation paths so fresh PCs without Node installed still work.
+    When running as a frozen/installed build, prefers MediaForge's bundled ``node.exe``
+    inside ``tools/`` first for consistent behavior across fresh PCs; otherwise checks
+    PATH (Deno -> Node -> Bun -> QuickJS) and falls back to bundled/system Node paths.
     """
+
+    def _find_bundled_node() -> tuple[str, str] | None:
+        exe_dir = Path(sys.executable).resolve().parent
+        bundled_nodes: list[Path] = [
+            exe_dir / "tools" / "node.exe",
+            exe_dir / "node.exe",
+            exe_dir / "_internal" / "tools" / "node.exe",
+            exe_dir / "_internal" / "node.exe",
+        ]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled_nodes.extend(
+                [
+                    Path(meipass) / "tools" / "node.exe",
+                    Path(meipass) / "node.exe",
+                ]
+            )
+        if not getattr(sys, "frozen", False):
+            bundled_nodes.append(
+                Path(__file__).resolve().parents[3] / "packaging" / "tools" / "node.exe"
+            )
+        for node_path in bundled_nodes:
+            if node_path.is_file():
+                return "node", str(node_path.resolve(strict=False))
+        return None
+
+    if getattr(sys, "frozen", False) and (bundled := _find_bundled_node()):
+        return bundled
 
     for runtime, candidates in (
         ("deno", ("deno", "deno.exe")),
@@ -277,29 +305,8 @@ def detect_javascript_runtime() -> tuple[str, str] | None:
             if executable := shutil.which(candidate):
                 return runtime, str(Path(executable).resolve(strict=False))
 
-    # Check bundled MediaForge tools/ directory (frozen portable build & dev checkout)
-    exe_dir = Path(sys.executable).resolve().parent
-    bundled_nodes: list[Path] = [
-        exe_dir / "tools" / "node.exe",
-        exe_dir / "node.exe",
-        exe_dir / "_internal" / "tools" / "node.exe",
-        exe_dir / "_internal" / "node.exe",
-    ]
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        bundled_nodes.extend(
-            [
-                Path(meipass) / "tools" / "node.exe",
-                Path(meipass) / "node.exe",
-            ]
-        )
-    if not getattr(sys, "frozen", False):
-        bundled_nodes.append(
-            Path(__file__).resolve().parents[3] / "packaging" / "tools" / "node.exe"
-        )
-    for node_path in bundled_nodes:
-        if node_path.is_file():
-            return "node", str(node_path.resolve(strict=False))
+    if bundled := _find_bundled_node():
+        return bundled
 
     if os.name == "nt":
         program_files = os.environ.get("PROGRAMFILES")

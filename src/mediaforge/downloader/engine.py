@@ -32,6 +32,7 @@ from .models import (
     OverwritePolicy,
     QualityPreset,
     ResultStatus,
+    VideoContainer,
     utc_now,
 )
 from .options import YtdlpOptionBuilder
@@ -44,7 +45,7 @@ from .progress import (
     event_from_postprocessor_hook,
     event_from_progress_hook,
 )
-from .verification import verify_output_files
+from .verification import ensure_windows_compatible_audio, verify_output_files
 from .kisskh import KissKHResolver, is_kisskh_url, parse_kisskh_url
 from .flickreels import FlickreelsResolver, is_flickreels_url, parse_flickreels_url
 from .direct_downloader import DirectFileDownloader, is_direct_file_candidate
@@ -476,6 +477,24 @@ class YtdlpDownloadEngine:
                 return self._failed_result(request, started_at, details, emit)
             verified_bytes = sum(downloaded_by_file.values())
             if final_paths:
+                if (
+                    request.options.mode is DownloadMode.VIDEO
+                    and request.options.container is not VideoContainer.WEBM
+                ):
+                    for candidate_path in sorted(final_paths, key=str):
+                        token.raise_if_cancelled()
+                        if ensure_windows_compatible_audio(
+                            candidate_path,
+                            ffmpeg_location=request.options.ffmpeg_location,
+                        ):
+                            emit(
+                                ProgressEvent(
+                                    request_id=request.request_id,
+                                    stage=DownloadStage.POST_PROCESSING,
+                                    percent=100.0,
+                                    message="Ensured Windows-compatible AAC audio",
+                                )
+                            )
                 emit(
                     ProgressEvent(
                         request_id=request.request_id,

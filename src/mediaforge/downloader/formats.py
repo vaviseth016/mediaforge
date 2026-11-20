@@ -56,10 +56,15 @@ def build_format_selector(options: DownloadOptions) -> str:
         # Matroska is primarily a merge target; source streams rarely use it.
         VideoContainer.MKV: ("",),
     }[options.container]
+    # Prefer Windows-native AAC/M4A audio (acodec^=mp4a / ext=m4a) for MP4, MKV, and SOURCE
+    # containers so videos play with audible sound out-of-the-box on fresh Windows 11 PCs
+    # (which do not decode Opus-in-MP4/MKV natively in Windows Media Player / Movies & TV).
     audio_filters = {
-        VideoContainer.MP4: ("[ext=m4a]", ""),
+        VideoContainer.MP4: ("[acodec^=mp4a]", "[ext=m4a]", ""),
+        VideoContainer.MKV: ("[acodec^=mp4a]", "[ext=m4a]", ""),
+        VideoContainer.SOURCE: ("[acodec^=mp4a]", "[ext=m4a]", ""),
         VideoContainer.WEBM: ("[ext=webm]", ""),
-    }.get(options.container, ("",))
+    }.get(options.container, ("[acodec^=mp4a]", "[ext=m4a]", ""))
 
     selectors: list[str] = []
     for dynamic_filter in preferred_dynamic_filters:

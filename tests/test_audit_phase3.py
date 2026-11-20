@@ -546,3 +546,188 @@ def test_p2_history_filter_emits_no_deprecation_warnings() -> None:
     dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
     assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
     assert proxy.rowCount() == 2
+
+
+def test_p2_bundled_tools_preferred_over_path_when_frozen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mediaforge.core import diagnostics
+    from mediaforge.downloader import options as opt_mod
+    from mediaforge.ui import controller as ctrl_mod
+
+    install_dir = tmp_path / "MediaForge"
+    tools_dir = install_dir / "tools"
+    tools_dir.mkdir(parents=True)
+    fake_exe = install_dir / "MediaForge.exe"
+    fake_exe.write_bytes(b"")
+
+    bundled_ffmpeg = tools_dir / "ffmpeg.exe"
+    bundled_aria2c = tools_dir / "aria2c.exe"
+    bundled_node = tools_dir / "node.exe"
+    for p in (bundled_ffmpeg, bundled_aria2c, bundled_node):
+        p.write_bytes(b"MZ")
+
+    external_dir = tmp_path / "external_old_ffmpeg"
+    external_dir.mkdir()
+    ext_ffmpeg = external_dir / "ffmpeg.exe"
+    ext_node = external_dir / "node.exe"
+    ext_ffmpeg.write_bytes(b"OLD")
+    ext_node.write_bytes(b"OLD")
+
+    # Even when PATH has older external ffmpeg/node, frozen build must prefer its bundled tools/
+    monkeypatch.setattr(diagnostics.sys, "executable", str(fake_exe))
+    monkeypatch.setattr(diagnostics.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name, path=None: str(ext_ffmpeg))
+    monkeypatch.setattr(
+        diagnostics,
+        "_run_version_command",
+        lambda name, command, timeout_seconds=5.0: diagnostics.ToolDiagnostic(
+            name=name, available=True, path=command[0], version="9.0.1", command=tuple(command)
+        ),
+    )
+
+    diag_ffmpeg = diagnostics.detect_tool("ffmpeg", ("ffmpeg", "ffmpeg.exe"), ("-version",))
+    assert diag_ffmpeg.available
+    assert Path(str(diag_ffmpeg.path)).resolve() == bundled_ffmpeg.resolve()
+
+    # Explicit user override in Settings must still win over bundled tools
+    diag_override = diagnostics.detect_tool(
+        "ffmpeg", ("ffmpeg", "ffmpeg.exe"), ("-version",), override=str(ext_ffmpeg)
+    )
+    assert Path(str(diag_override.path)).resolve() == ext_ffmpeg.resolve()
+
+    monkeypatch.setattr(ctrl_mod.sys, "executable", str(fake_exe))
+    monkeypatch.setattr(ctrl_mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(ctrl_mod.shutil, "which", lambda name, path=None: str(ext_ffmpeg))
+    assert Path(str(ctrl_mod._find_ffmpeg())).resolve() == bundled_ffmpeg.resolve()
+    assert Path(str(ctrl_mod._find_aria2c())).resolve() == bundled_aria2c.resolve()
+
+    monkeypatch.setattr(opt_mod.sys, "executable", str(fake_exe))
+    monkeypatch.setattr(opt_mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(opt_mod.shutil, "which", lambda name: str(ext_node))
+    detected_js = opt_mod.detect_javascript_runtime()
+    assert detected_js is not None
+    assert detected_js[0] == "node"
+    assert Path(detected_js[1]).resolve() == bundled_node.resolve()
+
+
+def test_p2_format_selector_prefers_windows_native_aac_audio(tmp_path: Path) -> None:
+    from mediaforge.core.config import Settings
+    from mediaforge.downloader.cookies import CookieConfig
+    from mediaforge.downloader.formats import build_format_selector
+    from mediaforge.downloader.models import DownloadOptions, VideoContainer
+    from mediaforge.ui.controller import ApplicationController
+
+    # Default fresh-PC settings must not lock to AV1
+    fresh = Settings(download_directory=str(tmp_path))
+    assert fresh.preferred_video_codecs == ("best",)
+
+    # MP4, MKV, and SOURCE containers must prefer Windows-native AAC (acodec^=mp4a / ext=m4a) before Opus
+    for container in (VideoContainer.MP4, VideoContainer.MKV, VideoContainer.SOURCE):
+        selector = build_format_selector(
+            DownloadOptions(output_directory=tmp_path, container=container)
+        )
+        assert "bestaudio[acodec^=mp4a]" in selector
+        assert selector.index("bestaudio[acodec^=mp4a]") < selector.index("+bestaudio/")
+
+    # Explicit WEBM keeps webm audio priority
+    webm_sel = build_format_selector(
+        DownloadOptions(output_directory=tmp_path, container=VideoContainer.WEBM)
+    )
+    assert "bestaudio[ext=webm]" in webm_sel
+
+    # Browser extension numeric & alphanumeric format_ids must pair with AAC audio first
+    dummy = SimpleNamespace(
+        settings=fresh,
+        _cookie_config=lambda _url=None: CookieConfig.none(),
+    )
+    opts_137 = ApplicationController._download_options(
+        dummy,  # type: ignore[arg-type]
+        {"url": "https://www.youtube.com/watch?v=abc", "format_id": "137", "quality": "1080", "container": "mp4"},
+    )
+    assert opts_137.custom_format_selector is not None
+    assert opts_137.custom_format_selector.startswith(
+        "137+bestaudio[acodec^=mp4a]/137+bestaudio[ext=m4a]/137+bestaudio/137/"
+    )
+
+    opts_drc = ApplicationController._download_options(
+        dummy,  # type: ignore[arg-type]
+        {"url": "https://www.youtube.com/watch?v=abc", "format_id": "399-drc", "quality": "1080", "container": "mp4"},
+    )
+    assert opts_drc.custom_format_selector is not None
+    assert opts_drc.custom_format_selector.startswith("399-drc+bestaudio[acodec^=mp4a]/")
+
+
+def test_p2_ensure_windows_compatible_audio_converts_opus_mp4_to_aac_live(tmp_path: Path) -> None:
+    from mediaforge.downloader.verification import ensure_windows_compatible_audio
+
+    tools_dir = ROOT / "packaging" / "tools"
+    ffmpeg_exe = tools_dir / "ffmpeg.exe"
+    ffprobe_exe = tools_dir / "ffprobe.exe"
+    if not ffmpeg_exe.is_file() or not ffprobe_exe.is_file():
+        pytest.skip("Bundled ffmpeg/ffprobe not present in packaging/tools")
+
+    sample_mp4 = tmp_path / "youtube_opus_sample.mp4"
+    gen = subprocess.run(
+        [
+            str(ffmpeg_exe),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x90:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "libopus",
+            "-strict",
+            "-2",
+            str(sample_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen.returncode == 0, f"Failed to synthesize Opus MP4 sample: {gen.stderr}"
+
+    def probe_codecs(path: Path) -> dict[str, str]:
+        p = subprocess.run(
+            [
+                str(ffprobe_exe),
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        streams = json.loads(p.stdout)["streams"]
+        return {str(s["codec_type"]): str(s["codec_name"]) for s in streams}
+
+    before = probe_codecs(sample_mp4)
+    assert before["video"] == "h264"
+    assert before["audio"] == "opus"
+
+    # First pass converts Opus -> AAC while keeping H.264 video lossless
+    converted = ensure_windows_compatible_audio(sample_mp4, ffmpeg_location=tools_dir)
+    assert converted is True
+    after = probe_codecs(sample_mp4)
+    assert after["video"] == "h264"
+    assert after["audio"] == "aac"
+
+    # Second pass sees AAC already present and returns False (zero re-encoding)
+    converted_again = ensure_windows_compatible_audio(sample_mp4, ffmpeg_location=tools_dir)
+    assert converted_again is False
