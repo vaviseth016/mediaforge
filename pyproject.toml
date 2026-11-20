@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mediaforge-downloader"
+version = "0.1.0"
+description = "A private, local-first desktop interface for authorized media downloads."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-Proprietary"
+authors = [{ name = "MediaForge contributors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Win32 (MS Windows)",
+  "Environment :: X11 Applications :: Qt",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Multimedia",
+]
+dependencies = [
+  "platformdirs>=4.3.6,<5",
+  "PySide6>=6.8.6,<7",
+  "qtawesome>=1.4",
+  "yt-dlp>=2025.1.1",
+  "yt-dlp-ejs>=0.8,<1",
+  "gallery-dl>=1.28",
+  "curl_cffi>=0.7",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.40"]
+dev = [
+  "build>=1.2.2",
+  "mypy>=1.14",
+  "pytest>=8.3",
+  "pytest-cov>=6",
+  "pytest-qt>=4.4",
+  "ruff>=0.9",
+]
+package = ["pyinstaller>=6.15"]
+
+[project.scripts]
+mediaforge = "mediaforge.__main__:main"
+
+[project.gui-scripts]
+mediaforge-gui = "mediaforge.__main__:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mediaforge = [
+  "resources/*.ico",
+  "resources/*.png",
+  "resources/*.js",
+  "resources/fonts/*",
+  "resources/icons/*",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-exclude = ["build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["mediaforge"]
+strict = true
+warn_unreachable = true
+show_error_codes = true
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers --basetemp=.pytest_temp_run -p no:cacheprovider"
+testpaths = ["tests"]
+markers = [
+  "integration: performs an opt-in integration check that may use external tools or networks",
+  "ui: exercises Qt widgets (runs with the offscreen backend in automation)",
+]

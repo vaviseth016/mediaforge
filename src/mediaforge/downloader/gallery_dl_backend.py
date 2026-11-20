@@ -1,0 +1,1151 @@
+"""gallery-dl integration for image/gallery downloads from social media.
+
+This module wraps the ``gallery_dl`` Python library to provide:
+
+* **URL detection** — determine whether a URL is best handled by gallery-dl
+  rather than yt-dlp (typically image galleries, carousels, user profiles).
+* **Metadata extraction** — produce a :class:`MediaMetadata` without
+  downloading, allowing the UI to preview thumbnails and item counts.
+* **Download execution** — download images/galleries with progress reporting
+  through the same :class:`ProgressEvent` infrastructure used by the
+  yt-dlp engine.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import urllib.request
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+from .cookies import CookieConfig, CookieMode, detect_default_browser
+from .errors import (
+    DownloadCancelled,
+    DownloaderError,
+    ErrorCategory,
+    ErrorDetails,
+    categorize_exception,
+)
+from .models import (
+    AnalysisOptions,
+    DownloadRequest,
+    DownloadResult,
+    DownloadStage,
+    FileSizeEstimate,
+    FormatInfo,
+    MediaEntry,
+    MediaMetadata,
+    MediaType,
+    ResultStatus,
+    SizeAccuracy,
+    ThumbnailInfo,
+    utc_now,
+)
+from .progress import CancellationToken, ProgressCallback, ProgressEvent, _safe_emit
+
+
+_log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Lazy import helpers
+# ---------------------------------------------------------------------------
+
+def _load_gallery_dl() -> Any:
+    """Import gallery_dl at runtime so the rest of the app starts even if it
+    is not installed."""
+    try:
+        import gallery_dl  # type: ignore[import-untyped]
+        return gallery_dl
+    except ImportError as exc:
+        raise DownloaderError(
+            ErrorCategory.DEPENDENCY_MISSING,
+            "gallery-dl is not installed. Install it with: pip install gallery-dl",
+            technical_details=str(exc),
+        ) from exc
+
+
+def _find_extractor(url: str) -> Any | None:
+    """Return a gallery-dl extractor instance for *url*, or ``None``."""
+    try:
+        from gallery_dl import extractor  # type: ignore[import-untyped]
+        return extractor.find(url)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# URL routing — decide gallery-dl vs yt-dlp
+# ---------------------------------------------------------------------------
+
+# Sites where gallery-dl is the primary/better handler for images.
+_GALLERY_DL_PREFERRED_CATEGORIES: frozenset[str] = frozenset({
+    "instagram", "twitter", "reddit", "pinterest", "pixiv", "flickr",
+    "tumblr", "deviantart", "artstation", "danbooru", "gelbooru",
+    "imgur", "behance", "500px", "unsplash", "vsco", "weibo",
+    "facebook", "bluesky", "snapchat", "mastodon",
+})
+
+# URL path fragments that hint at image/gallery content.
+_IMAGE_PATH_HINTS: tuple[str, ...] = (
+    "/photo/", "/photos/", "/image/", "/images/",
+    "/gallery/", "/album/", "/artwork/",
+    "/p/",  # Instagram shortcode
+    "/pin/",  # Pinterest
+)
+
+# File extensions that are clearly images.
+_IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".svg",
+    ".avif", ".heic", ".heif",
+})
+
+
+def is_gallery_dl_candidate(url: str) -> bool:
+    """Heuristically decide if *url* is better served by gallery-dl.
+
+    Returns ``True`` when gallery-dl has an extractor for the URL **and** the
+    URL looks like an image gallery rather than a video stream.
+    """
+    lower_url = url.lower()
+    if _is_facebook_url(url):
+        if any(hint in lower_url for hint in ("/share/p/", "/posts/", "/photo", "/photos/", "/media/set")):
+            return True
+        return False
+
+    extr = _find_extractor(url)
+    if extr is None:
+        return False
+
+    category = getattr(extr, "category", "")
+    subcategory = getattr(extr, "subcategory", "")
+
+    # Instagram reels are video-only; let yt-dlp handle them.
+    if category == "instagram" and subcategory == "reel":
+        return False
+
+    # TikTok user profiles and videos are video streams; let yt-dlp handle them.
+    # Only route to gallery-dl if explicitly an image/photo post (/photo/).
+    if category == "tiktok" and "/photo/" not in lower_url:
+        return False
+
+    # Preferred category — always use gallery-dl.
+    if category in _GALLERY_DL_PREFERRED_CATEGORIES:
+        return True
+
+    # URL path hints for image content.
+    if any(hint in lower_url for hint in _IMAGE_PATH_HINTS):
+        return True
+
+    # Direct image links.
+    from urllib.parse import urlsplit
+    path = urlsplit(url).path.lower()
+    if any(path.endswith(ext) for ext in _IMAGE_EXTENSIONS):
+        return True
+
+    return False
+
+
+def has_gallery_dl_extractor(url: str) -> bool:
+    """Return ``True`` if gallery-dl or built-in post extractors support this URL."""
+    if _is_facebook_url(url):
+        return True
+    if "tiktok.com" in url.lower() and "/photo/" not in url.lower():
+        return False
+    return _find_extractor(url) is not None
+
+
+def _is_facebook_url(url: str) -> bool:
+    """Return True if URL is a Facebook post, reel, share, or video link."""
+    lower = url.lower()
+    return any(d in lower for d in ("facebook.com", "fb.watch", "fb.com"))
+
+
+def _is_instagram_url(url: str) -> bool:
+    """Return True if URL is an Instagram post or carousel."""
+    lower = url.lower()
+    return "instagram.com" in lower and any(p in lower for p in ("/p/", "/reel/", "/tv/", "/share/"))
+
+
+def _extract_facebook_post(
+    url: str, token: CancellationToken | None = None
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract image/video URLs and metadata from a Facebook post without requiring login."""
+    if token:
+        token.raise_if_cancelled()
+
+    import html
+    import re
+    import urllib.request
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Mobile/15E148 Safari/604.1"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        final_url = resp.geturl()
+        content = resp.read().decode("utf-8", errors="ignore")
+
+    if token:
+        token.raise_if_cancelled()
+
+    def _meta(prop: str) -> str | None:
+        m = re.search(rf'<meta\s+property=["\']og:{prop}["\']\s+content=["\']([^"\']+)["\']', content)
+        if not m:
+            m = re.search(rf'<meta\s+content=["\']([^"\']+)["\']\s+property=["\']og:{prop}["\']', content)
+        return html.unescape(m.group(1)).strip() if m else None
+
+    title = _meta("title") or "Facebook Post"
+    desc = _meta("description") or ""
+    image_url = _meta("image")
+    canonical_url = _meta("url") or final_url
+
+    video_urls = re.findall(
+        r'(?:playable_url_quality_hd|browser_native_hd_url)["\']?\s*:\s*["\'](https?:[^"\']+)["\']',
+        content,
+    )
+    if not video_urls:
+        video_urls = re.findall(
+            r'(?:playable_url|browser_native_sd_url|sd_src)["\']?\s*:\s*["\'](https?:[^"\']+)["\']',
+            content,
+        )
+
+    id_match = re.search(r'/(\d{10,20})', canonical_url) or re.search(r'share/[prv]/([A-Za-z0-9]+)', url)
+    post_id = id_match.group(1) if id_match else "post"
+
+    image_urls: list[str] = []
+    image_metas: list[dict[str, Any]] = []
+
+    if video_urls:
+        vid_url = video_urls[0].replace(r"\/", "/").replace("&amp;", "&")
+        image_urls.append(vid_url)
+        clean_title = f"{title} - {desc[:60]}".strip(" -") if desc else title
+        image_metas.append({
+            "filename": f"facebook_video_{post_id}",
+            "extension": "mp4",
+            "url": vid_url,
+            "username": title,
+            "description": desc,
+            "title": clean_title,
+            "is_video": True,
+        })
+    elif image_url:
+        width, height = 600, 800
+        dim_m = re.search(r'mx(\d+)x(\d+)', image_url)
+        if dim_m:
+            width, height = int(dim_m.group(1)), int(dim_m.group(2))
+
+        image_urls.append(image_url)
+        clean_title = f"{title} - {desc[:60]}".strip(" -") if desc else title
+        image_metas.append({
+            "filename": f"facebook_{post_id}",
+            "extension": "jpg",
+            "url": image_url,
+            "width": width,
+            "height": height,
+            "username": title,
+            "description": desc,
+            "title": clean_title,
+            "is_video": False,
+        })
+
+    return image_urls, image_metas
+
+
+def _apply_gallery_dl_cookies(cookie_config: Any | None) -> None:
+    """Forward MediaForge cookie configuration to gallery-dl's runtime config."""
+    if cookie_config is None:
+        return
+    mode = getattr(cookie_config, "mode", None)
+    if not mode or mode is CookieMode.NONE:
+        return
+    try:
+        from gallery_dl import config as gd_config  # type: ignore[import-untyped]
+        if mode is CookieMode.NETSCAPE_FILE and getattr(cookie_config, "file_path", None):
+            p = Path(cookie_config.file_path).resolve(strict=False)
+            if p.exists():
+                gd_config.set((), "cookies", str(p))
+        elif mode in (CookieMode.BROWSER, CookieMode.AUTO):
+            target_browser = getattr(cookie_config, "browser", None)
+            if mode is CookieMode.AUTO and target_browser is None:
+                target_browser = detect_default_browser()
+            if target_browser is not None:
+                browser_val = getattr(target_browser, "value", str(target_browser))
+                profile = getattr(cookie_config, "browser_profile", None)
+                spec: tuple[str, ...] = (browser_val, profile) if profile else (browser_val,)
+                gd_config.set((), "cookies", spec)
+    except Exception as exc:
+        _log.debug("Failed to set gallery-dl cookies: %s", exc)
+
+
+def _extract_instagram_post(
+    url: str, token: CancellationToken | None = None
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract image URLs and metadata from an Instagram post without requiring login."""
+    if token:
+        token.raise_if_cancelled()
+
+    import yt_dlp
+    from yt_dlp.extractor.instagram import InstagramIE
+
+    class _InstagramImageExtractor(InstagramIE):
+        def raise_no_formats(self, msg: str, expected: bool = False) -> None:
+            pass  # Do not raise for image-only posts or carousels
+
+    ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True})
+    extractor = _InstagramImageExtractor(ydl)
+    extractor.initialize()
+
+    info = extractor._real_extract(url)
+    if token:
+        token.raise_if_cancelled()
+
+    raw_entries = info.get("entries") or [info]
+    image_urls: list[str] = []
+    image_metas: list[dict[str, Any]] = []
+
+    for i, entry in enumerate(raw_entries, start=1):
+        thumbs = entry.get("thumbnails") or []
+        if not thumbs:
+            continue
+        # yt-dlp orders thumbnails from lowest to highest resolution.
+        # If explicit width/height exist, take the max; otherwise the last item is the highest resolution.
+        best = max(
+            thumbs,
+            key=lambda t: ((t.get("width") or 0) * (t.get("height") or 0), t.get("preference") or 0),
+        )
+        if (best.get("width") or 0) <= 0:
+            best = thumbs[-1]
+
+        img_url = best.get("url")
+        if not img_url:
+            continue
+
+        eid = entry.get("id") or f"image_{i}"
+        image_urls.append(img_url)
+        image_metas.append({
+            "filename": eid,
+            "extension": "jpg",
+            "url": img_url,
+            "width": best.get("width"),
+            "height": best.get("height"),
+            "username": entry.get("uploader") or info.get("uploader") or info.get("channel"),
+            "description": entry.get("description") or info.get("description"),
+            "timestamp": entry.get("timestamp") or info.get("timestamp"),
+            "title": info.get("title") or entry.get("title"),
+        })
+
+    return image_urls, image_metas
+
+
+def _download_direct_image(
+    url: str,
+    dest: Path,
+    token: CancellationToken,
+    headers: dict[str, str] | None = None,
+) -> Path:
+    """Download a single image directly via HTTP with streaming and cancellation support."""
+    token.raise_if_cancelled()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        **(headers or {}),
+    }
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
+        while True:
+            token.raise_if_cancelled()
+            chunk = resp.read(64 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    return dest
+
+
+def _parse_instagram_profile_url(url: str) -> tuple[bool, str | None]:
+    """Check if URL points to an Instagram user profile."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    if "instagram.com" not in parts.netloc.lower():
+        return False, None
+    segments = [s for s in parts.path.strip("/").split("/") if s]
+    if not segments:
+        return False, None
+    reserved = {
+        "p", "reel", "reels", "tv", "stories", "explore", "accounts",
+        "direct", "developer", "api", "about", "legal", "directory",
+        "graphql", "ajax", "static", "challenge", "login", "emails",
+    }
+    first = segments[0].lower()
+    if first in reserved:
+        return False, None
+    return True, segments[0]
+
+
+def _extract_instagram_profile(
+    url: str,
+    username: str,
+    token: CancellationToken | None = None,
+    cookies: Any | None = None,
+    progress_callback: ProgressCallback | None = None,
+    request_id: UUID | None = None,
+    max_entries: int = 50,
+) -> MediaMetadata:
+    """Extract posts and reels from an Instagram profile feed as a collection."""
+    if token:
+        token.raise_if_cancelled()
+
+    from gallery_dl import extractor as gd_extractor
+    from gallery_dl.job import Message
+
+    if cookies is not None:
+        _apply_gallery_dl_cookies(cookies)
+
+    # Use /posts/ feed tab which targets PolarisProfilePostsTabContentQuery_connection
+    feed_url = f"https://www.instagram.com/{username}/posts/"
+    extr = gd_extractor.find(feed_url)
+    if extr is None:
+        extr = gd_extractor.find(f"https://www.instagram.com/{username}/")
+    if extr is None:
+        raise DownloaderError(
+            ErrorCategory.INVALID_URL,
+            f"Cannot find extractor for Instagram profile: {url}",
+        )
+
+    extr.initialize()
+
+    seen_posts: set[str] = set()
+    entries: list[MediaEntry] = []
+    thumbnails: list[ThumbnailInfo] = []
+    uploader_name = username
+    profile_pic: str | None = None
+
+    _safe_emit(
+        progress_callback,
+        ProgressEvent(
+            request_id=request_id or uuid4(),
+            stage=DownloadStage.ANALYZING,
+            message=f"Fetching posts from @{username}…",
+            percent=15.0,
+        ),
+        _log,
+    )
+
+    try:
+        for msg, _u, data in extr.items():
+            if token:
+                token.raise_if_cancelled()
+
+            # Message.Url (3) yields {**post, **file} containing display_url and post metadata
+            if msg == Message.Url and isinstance(data, dict):
+                shortcode = data.get("post_shortcode") or data.get("shortcode") or ""
+                post_id = str(shortcode or data.get("post_id") or data.get("pk") or "")
+                if not post_id or post_id in seen_posts:
+                    continue
+                seen_posts.add(post_id)
+
+                user_info = data.get("user") or {}
+                if isinstance(user_info, dict):
+                    uploader_name = user_info.get("full_name") or user_info.get("username") or uploader_name
+                    if not profile_pic:
+                        profile_pic = user_info.get("profile_pic_url")
+
+                caption = data.get("description") or data.get("caption") or ""
+                first_line = caption.split("\n")[0].strip() if caption else ""
+                title = first_line if first_line else f"Post {shortcode or len(entries) + 1}"
+                if len(title) > 90:
+                    title = title[:87] + "…"
+
+                thumb_url = data.get("display_url")
+                post_type = str(data.get("type") or "").lower()
+                raw_post_url = str(data.get("post_url") or "")
+                is_video = post_type == "reel" or bool(data.get("video_url")) or ("/reel/" in raw_post_url)
+
+                if is_video and shortcode:
+                    post_url = f"https://www.instagram.com/reel/{shortcode}/"
+                elif raw_post_url:
+                    post_url = raw_post_url
+                elif shortcode:
+                    post_url = f"https://www.instagram.com/p/{shortcode}/"
+                else:
+                    post_url = url
+
+                upload_date = _extract_date([data])
+                idx = len(entries) + 1
+
+                if thumb_url and len(thumbnails) < 5:
+                    thumbnails.append(ThumbnailInfo(
+                        url=thumb_url,
+                        width=_int_or_none(data.get("width")),
+                        height=_int_or_none(data.get("height")),
+                    ))
+
+                entries.append(MediaEntry(
+                    media_id=post_id,
+                    title=title,
+                    url=post_url,
+                    index=idx,
+                    duration_seconds=None,
+                    thumbnail_url=thumb_url,
+                    uploader=username,
+                    upload_date=upload_date,
+                    media_type=MediaType.VIDEO if is_video else MediaType.POST,
+                ))
+
+                if progress_callback and (idx % 5 == 0 or idx == 1):
+                    _safe_emit(
+                        progress_callback,
+                        ProgressEvent(
+                            request_id=request_id or uuid4(),
+                            stage=DownloadStage.ANALYZING,
+                            message=f"Discovered {idx} post(s) from @{username}…",
+                            percent=min(90.0, 20.0 + float(idx * 1.5)),
+                        ),
+                        _log,
+                    )
+
+                if len(entries) >= max_entries:
+                    break
+
+    except DownloadCancelled:
+        raise
+    except Exception as exc:
+        _log.warning("Instagram profile items extraction stopped: %s", exc)
+        if not entries:
+            is_login_redirect = "redirect to login" in str(exc).lower() or "login page" in str(exc).lower()
+            msg = (
+                f"Instagram is requiring login to view @{username}'s posts. "
+                f"Instagram has temporarily restricted anonymous requests from your IP."
+                if is_login_redirect
+                else f"Failed to fetch posts from Instagram profile @{username}: {exc}"
+            )
+            sugg = (
+                "Please import your browser cookies in Settings → Network → Manage Credentials (click 'Import cookies.txt…') "
+                "or select your browser under 'Browser Profile' to bypass Instagram's login wall."
+                if is_login_redirect
+                else "If this profile is private or requires login, configure cookies in Settings."
+            )
+            raise DownloaderError(
+                ErrorCategory.AUTHENTICATION_REQUIRED if is_login_redirect else ErrorCategory.EXTRACTOR_ERROR,
+                msg,
+                technical_details=str(exc),
+                suggestion=sugg,
+                retryable=True,
+            ) from exc
+
+    if not entries:
+        raise DownloaderError(
+            ErrorCategory.AUTHENTICATION_REQUIRED,
+            f"No posts found for Instagram profile @{username}. "
+            f"Instagram is requiring authentication or the account is private.",
+            suggestion="Import your browser cookies in Settings → Network → Manage Credentials to access this profile.",
+        )
+
+    if profile_pic and not thumbnails:
+        thumbnails.append(ThumbnailInfo(url=profile_pic))
+
+    display_name = f"{uploader_name} (@{username})" if uploader_name and uploader_name != username else f"@{username}"
+    profile_title = f"{display_name} — Instagram Profile"
+
+    _safe_emit(
+        progress_callback,
+        ProgressEvent(
+            request_id=request_id or uuid4(),
+            stage=DownloadStage.FINALIZING,
+            message=f"Found {len(entries)} items on @{username}'s profile",
+            percent=100.0,
+        ),
+        _log,
+    )
+
+    return MediaMetadata(
+        media_id=f"instagram_user_{username}",
+        source_url=url,
+        title=profile_title,
+        extractor="gallery-dl:instagram:user",
+        media_type=MediaType.COLLECTION,
+        webpage_url=f"https://www.instagram.com/{username}/",
+        uploader=username,
+        uploader_id=username,
+        thumbnails=tuple(thumbnails),
+        entries=tuple(entries),
+        playlist_count=len(entries),
+        estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metadata extraction (analysis without download)
+# ---------------------------------------------------------------------------
+
+class GalleryDlAnalyzer:
+    """Extract metadata from gallery-dl–supported URLs.
+
+    The analyzer uses gallery-dl's ``DataJob`` internally to enumerate all
+    image URLs and their metadata without actually downloading anything.
+    """
+
+    def __init__(self, *, logger: logging.Logger | None = None) -> None:
+        self._logger = logger or _log
+
+    def analyze(
+        self,
+        url: str,
+        *,
+        options: AnalysisOptions | None = None,
+        cancellation_token: CancellationToken | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> MediaMetadata:
+        """Synchronous analysis — intended for a worker thread."""
+        token = cancellation_token or CancellationToken()
+        token.raise_if_cancelled()
+
+        request_id = uuid4()
+        _safe_emit(progress_callback, ProgressEvent(
+            request_id=request_id,
+            stage=DownloadStage.ANALYZING,
+            message="Extracting gallery metadata via gallery-dl…",
+        ), self._logger)
+
+        gd = _load_gallery_dl()
+        from gallery_dl import extractor as gd_extractor, config as gd_config  # type: ignore[import-untyped]
+        from gallery_dl.job import DataJob  # type: ignore[import-untyped]
+
+        # Apply cookies if configured in options
+        if options and hasattr(options, "cookies"):
+            _apply_gallery_dl_cookies(options.cookies)
+
+        # Check if URL points to an Instagram profile
+        is_profile, username = _parse_instagram_profile_url(url)
+        if is_profile and username:
+            return _extract_instagram_profile(
+                url=url,
+                username=username,
+                token=token,
+                cookies=getattr(options, "cookies", None) if options else None,
+                progress_callback=progress_callback,
+                request_id=request_id,
+            )
+
+        extr = gd_extractor.find(url)
+        if extr is None and not _is_instagram_url(url) and not _is_facebook_url(url):
+            raise DownloaderError(
+                ErrorCategory.INVALID_URL,
+                f"gallery-dl does not support this URL: {url}",
+            )
+
+        category = getattr(
+            extr,
+            "category",
+            "facebook" if _is_facebook_url(url) else ("instagram" if _is_instagram_url(url) else "unknown"),
+        )
+        subcategory = getattr(
+            extr,
+            "subcategory",
+            "post" if (_is_instagram_url(url) or _is_facebook_url(url)) else "",
+        )
+
+        image_urls: list[str] = []
+        image_metas: list[dict[str, Any]] = []
+
+        # For Facebook posts, try our Facebook post extractor
+        if _is_facebook_url(url):
+            try:
+                image_urls, image_metas = _extract_facebook_post(url, token)
+            except Exception as fb_exc:
+                self._logger.debug("Initial Facebook extraction attempt: %s", fb_exc)
+
+        # For Instagram posts, try our zero-auth extractor first to avoid login redirects
+        elif _is_instagram_url(url):
+            try:
+                image_urls, image_metas = _extract_instagram_post(url, token)
+            except Exception as ig_exc:
+                self._logger.debug("Initial Instagram extraction attempt: %s", ig_exc)
+
+        # Standard gallery-dl DataJob if not already extracted
+        if not image_urls:
+            job = DataJob(url, file=None, resolve=True)
+            try:
+                job.run()
+            except Exception as exc:
+                token.raise_if_cancelled()
+                if _is_instagram_url(url):
+                    try:
+                        image_urls, image_metas = _extract_instagram_post(url, token)
+                    except Exception:
+                        pass
+                if not image_urls:
+                    raise DownloaderError(
+                        ErrorCategory.EXTRACTOR_ERROR,
+                        f"gallery-dl extraction failed for {category}: {exc}",
+                        technical_details=str(exc),
+                        retryable=True,
+                    ) from exc
+
+            token.raise_if_cancelled()
+            if not image_urls:
+                image_urls = list(job.data_urls)
+                image_metas = list(job.data_meta)
+
+            if not image_urls and _is_instagram_url(url):
+                try:
+                    image_urls, image_metas = _extract_instagram_post(url, token)
+                except Exception as ig_post_exc:
+                    self._logger.debug("Instagram post fallback after DataJob: %s", ig_post_exc)
+
+        if not image_urls:
+            raise DownloaderError(
+                ErrorCategory.EXTRACTOR_ERROR,
+                f"No images found at this URL. The {category} post may require "
+                f"authentication or may not contain downloadable content.",
+                suggestion="Try configuring cookies in Settings for authentication.",
+            )
+
+        # Build MediaMetadata from the extracted data.
+        title = _extract_title(image_metas, category, subcategory, url)
+        uploader = _extract_field(image_metas, "username", "user", "uploader", "author")
+        description = _extract_field(image_metas, "description", "caption", "content")
+        upload_date = _extract_date(image_metas)
+
+        # Build thumbnail info from the first image.
+        thumbnails: list[ThumbnailInfo] = []
+        for meta in image_metas[:5]:  # Use first 5 images as thumbnails.
+            thumb_url = meta.get("url") or meta.get("_url")
+            if thumb_url and isinstance(thumb_url, str):
+                thumbnails.append(ThumbnailInfo(
+                    url=thumb_url,
+                    width=_int_or_none(meta.get("width")),
+                    height=_int_or_none(meta.get("height")),
+                ))
+
+        # Build entries for multi-image galleries (carousels).
+        entries: list[MediaEntry] = []
+        for i, (img_url, meta) in enumerate(zip(image_urls, image_metas), start=1):
+            filename = meta.get("filename") or f"image_{i}"
+            extension = meta.get("extension") or "jpg"
+            entry_title = f"{filename}.{extension}"
+            thumb = meta.get("url") or img_url
+
+            entries.append(MediaEntry(
+                media_id=f"{category}_{i}",
+                title=entry_title,
+                url=img_url,
+                index=i,
+                thumbnail_url=thumb if isinstance(thumb, str) else None,
+                media_type=MediaType.POST,
+            ))
+
+        # Determine overall media type.
+        if len(entries) > 1:
+            media_type = MediaType.COLLECTION
+        elif len(entries) == 1:
+            media_type = MediaType.POST
+        else:
+            media_type = MediaType.UNKNOWN
+
+        # Build format entry for single item
+        formats: list[FormatInfo] = []
+        if len(image_metas) == 1:
+            meta0 = image_metas[0]
+            is_vid = meta0.get("is_video", False)
+            ext = meta0.get("extension") or ("mp4" if is_vid else "jpg")
+            w = _int_or_none(meta0.get("width"))
+            h = _int_or_none(meta0.get("height"))
+            formats.append(FormatInfo(
+                format_id="original",
+                extension=ext,
+                description=f"Original {'Video' if is_vid else 'Photo'}" + (f" ({w}x{h})" if w and h else ""),
+                width=w,
+                height=h,
+                video_codec="h264" if is_vid else "mjpeg",
+                audio_codec="aac" if is_vid else None,
+            ))
+
+        metadata = MediaMetadata(
+            media_id=f"gallery-dl-{category}-{subcategory}",
+            source_url=url,
+            title=title,
+            extractor=f"gallery-dl:{category}",
+            media_type=media_type,
+            webpage_url=url,
+            uploader=uploader,
+            description=description,
+            upload_date=upload_date,
+            thumbnails=tuple(thumbnails),
+            formats=tuple(formats),
+            entries=tuple(entries) if len(entries) > 1 else (),
+            playlist_count=len(entries) if len(entries) > 1 else None,
+            estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+        )
+
+        _safe_emit(progress_callback, ProgressEvent(
+            request_id=request_id,
+            stage=DownloadStage.FINALIZING,
+            percent=100.0,
+            message=f"Found {len(image_urls)} image(s) via gallery-dl",
+        ), self._logger)
+
+        return metadata
+
+    async def analyze_async(
+        self,
+        url: str,
+        *,
+        options: AnalysisOptions | None = None,
+        cancellation_token: CancellationToken | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> MediaMetadata:
+        token = cancellation_token or CancellationToken()
+        try:
+            return await asyncio.to_thread(
+                self.analyze, url,
+                options=options,
+                cancellation_token=token,
+                progress_callback=progress_callback,
+            )
+        except asyncio.CancelledError:
+            token.cancel("Analysis task cancelled")
+            raise
+
+
+# ---------------------------------------------------------------------------
+# Download engine
+# ---------------------------------------------------------------------------
+
+class GalleryDlDownloadEngine:
+    """Download images using gallery-dl with progress reporting.
+
+    This engine uses gallery-dl's ``DownloadJob`` internally but wraps
+    it with :class:`ProgressEvent` emission and :class:`CancellationToken`
+    support so it integrates seamlessly with MediaForge's UI.
+    """
+
+    def __init__(self, *, logger: logging.Logger | None = None) -> None:
+        self._logger = logger or _log
+
+    def download(
+        self,
+        request: DownloadRequest,
+        *,
+        progress_callback: ProgressCallback | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> DownloadResult:
+        token = cancellation_token or CancellationToken()
+        started_at = utc_now()
+        output_dir = request.options.output_directory
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        _safe_emit(progress_callback, ProgressEvent(
+            request_id=request.request_id,
+            stage=DownloadStage.DOWNLOADING,
+            message="Downloading images via gallery-dl…",
+        ), self._logger)
+
+        try:
+            token.raise_if_cancelled()
+            downloaded_files = self._run_gallery_dl(
+                url=request.url,
+                output_dir=output_dir,
+                token=token,
+                progress_callback=progress_callback,
+                request_id=request.request_id,
+                cookies=request.options.cookies,
+            )
+            token.raise_if_cancelled()
+
+            _safe_emit(progress_callback, ProgressEvent(
+                request_id=request.request_id,
+                stage=DownloadStage.COMPLETED,
+                percent=100.0,
+                message=f"Downloaded {len(downloaded_files)} file(s)",
+            ), self._logger)
+
+            total_bytes = sum(f.stat().st_size for f in downloaded_files if f.exists())
+
+            return DownloadResult(
+                request_id=request.request_id,
+                source_url=request.url,
+                status=ResultStatus.COMPLETED,
+                started_at=started_at,
+                finished_at=utc_now(),
+                output_files=tuple(downloaded_files),
+                bytes_downloaded=total_bytes,
+            )
+
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            if token.is_cancelled:
+                raise DownloadCancelled(token.reason) from exc
+
+            details = categorize_exception(exc)
+            self._logger.error("gallery-dl download failed: %s", exc)
+
+            _safe_emit(progress_callback, ProgressEvent(
+                request_id=request.request_id,
+                stage=DownloadStage.FAILED,
+                message=f"Download failed: {exc}",
+            ), self._logger)
+
+            return DownloadResult(
+                request_id=request.request_id,
+                source_url=request.url,
+                status=ResultStatus.FAILED,
+                started_at=started_at,
+                finished_at=utc_now(),
+                error=ErrorDetails(
+                    category=details.category,
+                    message=details.message,
+                    technical_details=details.technical_details,
+                ),
+            )
+
+    async def download_async(
+        self,
+        request: DownloadRequest,
+        *,
+        progress_callback: ProgressCallback | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> DownloadResult:
+        token = cancellation_token or CancellationToken()
+        try:
+            return await asyncio.to_thread(
+                self.download, request,
+                progress_callback=progress_callback,
+                cancellation_token=token,
+            )
+        except asyncio.CancelledError:
+            token.cancel("Download task cancelled")
+            raise
+
+    def _run_gallery_dl(
+        self,
+        url: str,
+        output_dir: Path,
+        token: CancellationToken,
+        progress_callback: ProgressCallback | None,
+        request_id: UUID,
+        cookies: CookieConfig | None = None,
+    ) -> list[Path]:
+        """Execute gallery-dl download and collect output file paths."""
+        from gallery_dl import config as gd_config  # type: ignore[import-untyped]
+        from gallery_dl.job import DownloadJob  # type: ignore[import-untyped]
+
+        # Configure gallery-dl for this download.
+        gd_config.clear()
+        gd_config.set((), "base-directory", str(output_dir))
+        gd_config.set((), "directory", ())  # Flat directory (no subdirs).
+        gd_config.set((), "filename", "{filename}.{extension}")
+        gd_config.set((), "skip", True)  # Skip already-downloaded files.
+
+        if cookies is not None:
+            _apply_gallery_dl_cookies(cookies)
+
+        # Collect downloaded file paths via a custom hook.
+        downloaded: list[Path] = []
+        total_found = 0
+
+        # For Facebook posts, download directly using our Facebook post extractor
+        if _is_facebook_url(url):
+            try:
+                img_urls, img_metas = _extract_facebook_post(url, token)
+                for i, (i_url, meta) in enumerate(zip(img_urls, img_metas), start=1):
+                    token.raise_if_cancelled()
+                    _safe_emit(progress_callback, ProgressEvent(
+                        request_id=request_id,
+                        stage=DownloadStage.DOWNLOADING,
+                        message=f"Downloading Facebook image {i}/{len(img_urls)}…",
+                        percent=float((i - 1) / max(1, len(img_urls)) * 100),
+                    ), self._logger)
+                    fn = meta.get("filename") or f"facebook_{i}"
+                    ext = meta.get("extension") or "jpg"
+                    dest_file = output_dir / f"{fn}.{ext}"
+                    _download_direct_image(i_url, dest_file, token)
+                    if dest_file.exists():
+                        downloaded.append(dest_file)
+                if downloaded:
+                    return downloaded
+            except Exception as fb_err:
+                self._logger.debug("Facebook direct download failed: %s", fb_err)
+
+        # We need to subclass DownloadJob to intercept completions.
+        class _TrackedDownloadJob(DownloadJob):
+            def handle_url(inner_self, dl_url: str, kwdict: dict[str, Any]) -> None:
+                nonlocal total_found
+                token.raise_if_cancelled()
+                total_found += 1
+                _safe_emit(progress_callback, ProgressEvent(
+                    request_id=request_id,
+                    stage=DownloadStage.DOWNLOADING,
+                    message=f"Downloading image {total_found}…",
+                    percent=None,
+                ), self._logger)
+                super(_TrackedDownloadJob, inner_self).handle_url(dl_url, kwdict)
+
+                # After download, collect the file path.
+                if inner_self.pathfmt and inner_self.pathfmt.path:
+                    fpath = Path(inner_self.pathfmt.path)
+                    if fpath.exists():
+                        downloaded.append(fpath)
+
+            def handle_directory(inner_self, kwdict: dict[str, Any]) -> None:
+                token.raise_if_cancelled()
+                super(_TrackedDownloadJob, inner_self).handle_directory(kwdict)
+
+        job = _TrackedDownloadJob(url)
+        status = job.run()
+
+        # If gallery-dl couldn't download anything, try direct fallback
+        if not downloaded:
+            if _is_facebook_url(url):
+                try:
+                    img_urls, img_metas = _extract_facebook_post(url, token)
+                    for i, (i_url, meta) in enumerate(zip(img_urls, img_metas), start=1):
+                        token.raise_if_cancelled()
+                        _safe_emit(progress_callback, ProgressEvent(
+                            request_id=request_id,
+                            stage=DownloadStage.DOWNLOADING,
+                            message=f"Downloading Facebook image {i}/{len(img_urls)}…",
+                            percent=float((i - 1) / max(1, len(img_urls)) * 100),
+                        ), self._logger)
+                        fn = meta.get("filename") or f"facebook_{i}"
+                        ext = meta.get("extension") or "jpg"
+                        dest_file = output_dir / f"{fn}.{ext}"
+                        _download_direct_image(i_url, dest_file, token)
+                        if dest_file.exists():
+                            downloaded.append(dest_file)
+                except Exception as fb_err:
+                    self._logger.debug("Facebook direct download fallback failed: %s", fb_err)
+            elif _is_instagram_url(url):
+                try:
+                    img_urls, img_metas = _extract_instagram_post(url, token)
+                    for i, (i_url, meta) in enumerate(zip(img_urls, img_metas), start=1):
+                        token.raise_if_cancelled()
+                        _safe_emit(progress_callback, ProgressEvent(
+                            request_id=request_id,
+                            stage=DownloadStage.DOWNLOADING,
+                            message=f"Downloading image {i}/{len(img_urls)}…",
+                            percent=float((i - 1) / max(1, len(img_urls)) * 100),
+                        ), self._logger)
+                        fn = meta.get("filename") or f"instagram_{i}"
+                        ext = meta.get("extension") or "jpg"
+                        dest_file = output_dir / f"{fn}.{ext}"
+                        _download_direct_image(i_url, dest_file, token)
+                        if dest_file.exists():
+                            downloaded.append(dest_file)
+                except Exception as ig_err:
+                    self._logger.debug("Instagram direct download fallback failed: %s", ig_err)
+            elif any(ext in url.lower() for ext in _IMAGE_EXTENSIONS):
+                try:
+                    from urllib.parse import urlsplit
+                    p_path = urlsplit(url).path
+                    fname = Path(p_path).name or f"image_{uuid4().hex[:8]}.jpg"
+                    dest_file = output_dir / fname
+                    _download_direct_image(url, dest_file, token)
+                    if dest_file.exists():
+                        downloaded.append(dest_file)
+                except Exception as dl_err:
+                    self._logger.debug("Direct image download fallback failed: %s", dl_err)
+
+        if not downloaded:
+            raise DownloaderError(
+                ErrorCategory.EXTRACTOR_ERROR,
+                f"gallery-dl download failed with status {status}",
+                retryable=False,
+            )
+
+        return downloaded
+
+
+# ---------------------------------------------------------------------------
+# Private helpers
+# ---------------------------------------------------------------------------
+
+def _extract_title(
+    metas: list[dict[str, Any]],
+    category: str,
+    subcategory: str,
+    url: str,
+) -> str:
+    """Try to build a human-readable title from gallery-dl metadata."""
+    for meta in metas[:3]:
+        for key in ("title", "post_title", "description", "caption", "content"):
+            val = meta.get(key)
+            if val and isinstance(val, str):
+                title = val.strip()
+                if len(title) > 120:
+                    title = title[:117] + "…"
+                return title
+
+    # Fallback: use uploader + category.
+    username = _extract_field(metas, "username", "user", "uploader", "author")
+    if username:
+        return f"{username} — {category} {subcategory}"
+
+    return f"{category} {subcategory} gallery"
+
+
+def _extract_field(metas: list[dict[str, Any]], *keys: str) -> str | None:
+    """Return the first non-empty string value found for any of *keys*."""
+    for meta in metas[:3]:
+        for key in keys:
+            val = meta.get(key)
+            if val and isinstance(val, str):
+                result = val.strip()
+                if result:
+                    return result
+    return None
+
+
+def _extract_date(metas: list[dict[str, Any]]) -> date | None:
+    """Try to parse an upload date from gallery-dl metadata."""
+    for meta in metas[:3]:
+        for key in ("date", "created_at", "upload_date", "timestamp"):
+            val = meta.get(key)
+            if val is None:
+                continue
+            if isinstance(val, (datetime, date)):
+                return val.date() if isinstance(val, datetime) else val
+            if isinstance(val, (int, float)):
+                try:
+                    dt = datetime.fromtimestamp(val, tz=timezone.utc)
+                    return dt.date()
+                except (ValueError, OSError, OverflowError):
+                    continue
+            if isinstance(val, str):
+                raw = val.strip()[:10]
+                try:
+                    return date.fromisoformat(raw)
+                except ValueError:
+                    continue
+    return None
+
+
+def _int_or_none(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        result = int(val)  # type: ignore[arg-type]
+        return result if result >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+__all__ = [
+    "GalleryDlAnalyzer",
+    "GalleryDlDownloadEngine",
+    "has_gallery_dl_extractor",
+    "is_gallery_dl_candidate",
+    "_parse_instagram_profile_url",
+]

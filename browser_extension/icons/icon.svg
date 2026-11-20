@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="appleBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0077ED"/>
+      <stop offset="100%" stop-color="#0062C4"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#appleBlue)"/>
+  <path d="M64 88 L38 60 L52 60 L52 36 L76 36 L76 60 L90 60 Z" fill="#FFFFFF"/>
+  <rect x="38" y="94" width="52" height="6" rx="3" fill="#FFFFFF" opacity="0.9"/>
+</svg>

@@ -1,0 +1,167 @@
+"""Targeted regression tests for Phase 3 audit hardening (Extensions, Bridge focus, HistoryFilter)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import urllib.request
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+EXT_DIR = ROOT / "browser_extension"
+FIREFOX_DIR = EXT_DIR / "firefox"
+
+
+def test_p2_extension_manifests_and_firefox_sync() -> None:
+    chrome_manifest = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
+    ff_manifest = json.loads((FIREFOX_DIR / "manifest.json").read_text(encoding="utf-8"))
+
+    assert chrome_manifest["version"] == ff_manifest["version"]
+    assert "alarms" in chrome_manifest["permissions"]
+    assert "alarms" in ff_manifest["permissions"]
+    assert "storage" in chrome_manifest["permissions"]
+    assert "downloads" in ff_manifest["permissions"]
+
+    for shared_file in ("background.js", "content.js", "content.css", "page_sniffer.js"):
+        assert (EXT_DIR / shared_file).read_bytes() == (FIREFOX_DIR / shared_file).read_bytes()
+
+
+def test_p2_extension_js_syntax_valid() -> None:
+    node_exe = ROOT / "packaging" / "tools" / "node.exe"
+    if not node_exe.is_file():
+        pytest.skip("Bundled node.exe not present in packaging/tools")
+
+    for js_path in (
+        EXT_DIR / "background.js",
+        EXT_DIR / "content.js",
+        EXT_DIR / "page_sniffer.js",
+        FIREFOX_DIR / "background.js",
+        FIREFOX_DIR / "content.js",
+    ):
+        completed = subprocess.run(
+            [str(node_exe), "--check", str(js_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, f"Syntax error in {js_path}: {completed.stderr}"
+
+
+def test_p2_extension_hardening_features_present() -> None:
+    bg = (EXT_DIR / "background.js").read_text(encoding="utf-8")
+    content = (EXT_DIR / "content.js").read_text(encoding="utf-8")
+
+    # MV3 Service Worker persistence & alarms reconnect
+    assert "chrome.storage.session" in bg
+    assert "ensureSessionHydrated" in bg
+    assert "chrome.alarms.create" in bg
+    assert "chrome.alarms.onAlarm" in bg
+
+    # Shared bounded outgoing header capture (no leaked fallback listener)
+    assert "function handleOutgoingRequestHeaders" in bg
+    assert bg.count("handleOutgoingRequestHeaders") >= 3
+
+    # POST /api/formats with request headers and port scan retry
+    assert "/api/formats" in bg
+    assert 'method: "POST"' in bg
+    assert "request_headers: reqHeaders" in bg
+
+    # Firefox downloads.onCreated takeover fallback
+    assert "chrome.downloads.onDeterminingFilename" in bg
+    assert "chrome.downloads.onCreated" in bg
+
+    # Toolbar icon guard avoids bogus analyze on non-media pages
+    assert 'action: "focus"' in bg
+    assert "isLikelyMediaOrSupportedUrl" in bg
+
+    # Multi-video panel scroll refresh key includes pageVideosKey
+    assert "pageVideosKey" in content
+    assert "appendMultiVideoSection(list, pageVideos)" in content
+
+
+def test_p2_bridge_http_focus_endpoint_emits_focus_action() -> None:
+    import socket
+
+    from PySide6.QtWidgets import QApplication
+    from mediaforge.services.browser_bridge import BrowserBridgeServer
+
+    _app = QApplication.instance() or QApplication(["mediaforge-tests"])
+    received: list[dict[str, object]] = []
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        http_port = s.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        ws_port = s.getsockname()[1]
+
+    server = BrowserBridgeServer(start_port=http_port, start_ws_port=ws_port)
+    server.download_requested.connect(received.append)
+    assert server.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/api/focus",
+            data=b'{"action":"focus"}',
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "chrome-extension://abcdefghijklmnop",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["success"] is True
+
+        _app.processEvents()
+        assert received
+        assert received[-1]["action"] == "focus"
+    finally:
+        server.stop()
+
+
+def test_p2_controller_focus_action_does_not_analyze_url() -> None:
+    from mediaforge.ui.controller import ApplicationController
+
+    dummy = SimpleNamespace(
+        window=MagicMock(isVisible=MagicMock(return_value=False)),
+        _analyze_url=MagicMock(),
+    )
+    ApplicationController._handle_browser_download(dummy, {"action": "focus"})  # type: ignore[arg-type]
+
+    dummy.window.showNormal.assert_called_once()
+    dummy.window.raise_.assert_called_once()
+    dummy.window.activateWindow.assert_called_once()
+    dummy._analyze_url.assert_not_called()
+
+
+def test_p2_history_filter_emits_no_deprecation_warnings() -> None:
+    from PySide6.QtWidgets import QApplication
+    from mediaforge.ui.pages.history import HistoryFilter, HistoryModel
+
+    _app = QApplication.instance() or QApplication(["mediaforge-tests"])
+    model = HistoryModel()
+    model.set_records(
+        [
+            {"title": "Alpha Clip", "platform": "YouTube", "format": "mp4"},
+            {"title": "Beta Song", "platform": "SoundCloud", "format": "mp3"},
+        ]
+    )
+    proxy = HistoryFilter()
+    proxy.setSourceModel(model)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        proxy.set_query("alpha")
+        proxy.set_type_filter(["MP4 Video"])
+        proxy.set_query("")
+        proxy.set_type_filter([])
+
+    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+    assert proxy.rowCount() == 2

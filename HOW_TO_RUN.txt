@@ -1,0 +1,22 @@
+How to run the MediaForge Downloader Project:
+
+1. Activate your virtual environment (if not already activated):
+   .\.venv\Scripts\Activate.ps1
+
+2. Install the project in editable mode (only needs to be done once):
+   python -m pip install -e .
+
+3. Run the application using any of the following commands:
+   python -m mediaforge
+   
+   OR
+   
+   mediaforge
+   
+   OR
+   
+   mediaforge-gui
+
+Running via VS Code:
+- Open `src/mediaforge/__main__.py` and click the Play button.
+- OR use the 'Run MediaForge' debug configuration if you have set up launch.json.

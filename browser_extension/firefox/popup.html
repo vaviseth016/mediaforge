@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MediaForge Downloader</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="mf-popup-container">
+    <!-- Header -->
+    <header class="mf-header">
+      <div class="mf-logo-group">
+        <img class="mf-logo-icon" src="icons/icon32.png" alt="MediaForge" />
+        <div>
+          <div class="mf-logo-row">
+            <span class="mf-logo-title">MediaForge</span>
+            <span class="mf-pro-badge">PRO</span>
+          </div>
+          <div class="mf-logo-subtitle">Video Downloader</div>
+        </div>
+      </div>
+      <div class="mf-status-pill disconnected" id="mf-status-indicator" title="MediaForge Desktop App Status">
+        <span class="mf-status-dot"></span>
+        <span class="mf-status-label" id="mf-status-text">Connecting...</span>
+      </div>
+    </header>
+
+    <!-- Hero / Active Media Card -->
+    <div class="mf-hero-card" id="mf-hero-card">
+      <div class="mf-hero-top">
+        <span class="mf-domain-tag" id="mf-domain-tag">Active Tab</span>
+        <span class="mf-count-badge" id="mf-media-count">0</span>
+      </div>
+      <div class="mf-hero-title" id="mf-hero-title">Scanning current page…</div>
+    </div>
+
+    <!-- Main Content -->
+    <main class="mf-main">
+      <div class="mf-section-header">
+        <span class="mf-section-title">Available Streams & Qualities</span>
+      </div>
+
+      <div class="mf-stream-container" id="mf-streams-list">
+        <!-- Populated dynamically -->
+        <div class="mf-empty-state" id="mf-empty-state">
+          <svg class="mf-empty-icon" viewBox="0 0 24 24">
+            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 14H9V8h2v8zm4 0h-2V8h2v8z"/>
+          </svg>
+          <p>No video streams playing yet</p>
+          <span>Start video playback on YouTube, SabayFlix, FlickReels, etc.</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- Browser Download Interception Toggle -->
+    <div class="mf-interception-card">
+      <div class="mf-interception-info">
+        <div class="mf-interception-title">Catch Browser Downloads</div>
+        <div class="mf-interception-subtitle">Auto-download PDF, ISO, ZIP, EXE</div>
+      </div>
+      <label class="mf-switch">
+        <input type="checkbox" id="mf-intercept-toggle" checked>
+        <span class="mf-slider"></span>
+      </label>
+    </div>
+
+    <!-- Footer Actions -->
+    <footer class="mf-footer">
+      <button class="mf-btn-accent" id="mf-btn-download-all" disabled>
+        <svg class="mf-accent-icon" viewBox="0 0 16 16" fill="currentColor">
+          <path d="M8 11.5l-3.5-3.5h2V3h3v5h2L8 11.5zm-5 2h10v1.5H3v-1.5z"/>
+        </svg>
+        <span>Download All (<span id="mf-btn-count">0</span>)</span>
+      </button>
+      <div class="mf-footer-links">
+        <button class="mf-link-btn" id="mf-btn-open-app">Open Desktop App ↗</button>
+        <button class="mf-link-btn" id="mf-btn-refresh">Rescan Page ↻</button>
+      </div>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

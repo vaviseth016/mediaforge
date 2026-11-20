@@ -1,0 +1,60 @@
+# Python and tooling
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.Python
+.venv/
+venv/
+.pytest_cache/
+.pytest-tmp/
+.pytest-tmp*/
+.pytest_temp_run/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.smoke-*/
+.frozen-*/
+.legacy-*/
+.collection-tree-smoke/
+
+# Build, packaging, and large external tool binaries
+build/
+dist/
+packaging/tools/*.exe
+*.spec.bak
+installer/Output/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local application state and downloads
+portable.mode
+data/
+cache/
+logs/
+downloads/
+*.part
+*.ytdl
+*.sqlite
+*.sqlite3
+*.db
+settings.json
+
+# Authentication and secrets
+cookies*.txt
+*cookies*.txt
+*.cookies
+*.dpapi
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.token
