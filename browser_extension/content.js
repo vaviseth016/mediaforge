@@ -101,6 +101,7 @@
   let _scanTimer = null;
   let _titleTimer = null;
   let _panelTimer = null;
+  let ensureScrollListenersAttached = () => {};
   const _videoObservers = new WeakMap(); // Track per-video MutationObservers for cleanup
 
   function debouncedScan() {
@@ -538,16 +539,9 @@
     return null;
   }
 
-  // === IDM Architecture: Inject page_sniffer.js into page context ===
-  try {
-    if (!window.__MEDIAFORGE_SNIFFER_INJECTED__) {
-      window.__MEDIAFORGE_SNIFFER_INJECTED__ = true;
-      const s = document.createElement("script");
-      s.src = chrome.runtime.getURL("page_sniffer.js");
-      s.onload = () => s.remove();
-      (document.head || document.documentElement).appendChild(s);
-    }
-  } catch (e) {}
+  // Note: page_sniffer.js is loaded directly in MAIN world on YouTube via manifest.json.
+  // Non-YouTube HLS/DASH/MP4 streams are captured natively at zero page-JS cost via
+  // background.js chrome.webRequest.onHeadersReceived.
 
   /**
    * Synchronously read in-page player store element populated by page_sniffer.js (0ms access)
@@ -592,31 +586,11 @@
     }
   }
 
-  // 1. Listen for CustomEvent from page_sniffer.js (synchronous DOM event)
-  document.addEventListener("__MEDIAFORGE_PLAYER_EVENT__", (evt) => {
-    if (evt.detail) {
-      handleInPagePlayerData(evt.detail.streamingData, evt.detail.videoDetails, evt.detail.source);
-    }
-  });
-
-  // 2. Listen for direct streams (HLS/DASH) intercepted in page
-  document.addEventListener("__MEDIAFORGE_DIRECT_STREAM__", (evt) => {
-    if (evt.detail && evt.detail.url) {
-      addStreamToList(evt.detail);
-      showFloatingPanel(activeVideoElement);
-      updatePanelContent();
-    }
-  });
-
-  // 3. Listen for window.postMessage from page_sniffer.js
+  // Listen for single cross-world window.postMessage from page_sniffer.js (Chromium & Firefox)
   window.addEventListener("message", (event) => {
-    if (!event.data) return;
+    if (event.source !== window || !event.data) return;
     if (event.data.type === "__MEDIAFORGE_PLAYER_DATA__") {
       handleInPagePlayerData(event.data.streamingData, event.data.videoDetails, event.data.source);
-    } else if (event.data.type === "__MEDIAFORGE_DIRECT_STREAM__" && event.data.media) {
-      addStreamToList(event.data.media);
-      showFloatingPanel(activeVideoElement);
-      updatePanelContent();
     }
   });
 
@@ -811,8 +785,12 @@
       if (!hostname.includes("youtube.com") && !hostname.includes("youtu.be")) return null;
 
       const currentVideoId = getYouTubeVideoIdFromUrl(window.location.href);
+      // Skip scanning multi-megabyte inline scripts on YouTube Home / Search / Subscriptions pages
+      if (!currentVideoId) {
+        return null;
+      }
 
-      if (currentVideoId && _cachedDomVideoId === currentVideoId && _cachedDomLadder) {
+      if (_cachedDomVideoId === currentVideoId && _cachedDomLadder) {
         return _cachedDomLadder;
       }
 
@@ -863,9 +841,14 @@
   ];
 
   /**
-   * Request format ladder from in-page sniffer or desktop bridge
+   * Request format ladder from in-page sniffer (0ms) or on-demand from desktop bridge.
+   *
+   * PERFORMANCE: Never spawns background yt-dlp/node.exe while simply loading or scrolling pages!
+   * - On YouTube watch/shorts pages: in-page sniffer provides all 10-16 formats in 0ms; returns immediately.
+   * - On other platforms (TikTok, Facebook, Instagram, X, etc.): defers desktop yt-dlp probe until
+   *   `allowBackendProbe` is true (user opens the floating pill dropdown) and no formats/streams exist yet.
    */
-  function fetchFormatsForCurrentVideo(force = false) {
+  function fetchFormatsForCurrentVideo(force = false, allowBackendProbe = false) {
     const host = (window.location.hostname || "").toLowerCase();
     const path = (window.location.pathname || "").toLowerCase();
     if (
@@ -883,19 +866,33 @@
       return;
     }
 
+    const isYouTube = host.includes("youtube.com") || host.includes("youtu.be");
+    if (isYouTube && !getYouTubeVideoIdFromUrl(cleanUrl)) {
+      return;
+    }
+
     lastFetchedUrl = cleanUrl;
 
-    // 1. Trigger in-page sniffer via CustomEvent & postMessage immediately (like IDM)
-    try {
-      document.dispatchEvent(new CustomEvent("__MEDIAFORGE_POLL_PLAYER__"));
-      window.postMessage({ type: "__MEDIAFORGE_POLL_PLAYER__" }, "*");
-    } catch (e) {}
+    // 1. Fast path on YouTube: read in-page sniffer store / scripts (0ms, zero CPU/network hit)
+    if (isYouTube) {
+      const domFormats = extractYouTubeFormatsFromDOM();
+      if (domFormats && domFormats.length > 0) {
+        detectedFormats = domFormats;
+        updatePanelContent();
+        return; // In-page formats already complete — never spawn redundant backend yt-dlp!
+      }
+      // Ask page_sniffer.js once if store wasn't ready yet
+      try {
+        window.postMessage({ type: "__MEDIAFORGE_POLL_PLAYER__" }, "*");
+      } catch (e) {}
+    }
 
-    // 2. Fast path: check in-page DOM store and HTML scripts (renders in 0ms)
-    const domFormats = extractYouTubeFormatsFromDOM();
-    if (domFormats && domFormats.length > 0) {
-      detectedFormats = domFormats;
-      updatePanelContent();
+    // 2. Only probe desktop yt-dlp backend on-demand (when user opens the dropdown and formats are missing)
+    if (!allowBackendProbe) {
+      return;
+    }
+    if (detectedFormats.length > 0 && !force) {
+      return;
     }
 
     // Only query backend yt-dlp if URL is on a known video platform or is a direct media file/stream
@@ -906,7 +903,7 @@
       return;
     }
 
-    // 3. Query MediaForge local bridge for verified format ladder as fallback
+    // 3. Query MediaForge local bridge for verified format ladder on-demand
     if (formatFetchInProgress && !force) return;
     formatFetchInProgress = true;
 
@@ -1055,9 +1052,11 @@
       }
     }, 3000);
 
-    // Reposition on window scroll or resize (throttled via rAF) and detect active video in scroll feeds
+    // Reposition on window scroll or resize — attached LAZILY only once a <video> or floating panel
+    // exists on this page (zero scroll-capture overhead on text/non-media websites like Google/Gmail/Docs).
     let _rafPosition = null;
     let _scrollSyncTimer = null;
+    let _scrollListenersAttached = false;
     function throttledPosition() {
       if (!_rafPosition) {
         _rafPosition = requestAnimationFrame(() => {
@@ -1072,76 +1071,60 @@
         }, 220);
       }
     }
-    window.addEventListener("scroll", throttledPosition, { passive: true, capture: true });
-    window.addEventListener("resize", throttledPosition, { passive: true });
+    ensureScrollListenersAttached = function () {
+      if (_scrollListenersAttached) return;
+      _scrollListenersAttached = true;
+      window.addEventListener("scroll", throttledPosition, { passive: true, capture: true });
+      window.addEventListener("resize", throttledPosition, { passive: true });
+    };
     document.addEventListener("fullscreenchange", handleFullscreenChange);
 
-    // Hook History API for instant client-side SPA navigation
-    try {
-      const origPush = history.pushState;
-      history.pushState = function (...args) {
-        const ret = origPush.apply(this, args);
-        window.dispatchEvent(new Event("mf-locationchange"));
-        return ret;
-      };
-      const origReplace = history.replaceState;
-      history.replaceState = function (...args) {
-        const ret = origReplace.apply(this, args);
-        window.dispatchEvent(new Event("mf-locationchange"));
-        return ret;
-      };
-    } catch (e) {}
+    const isTopFrame = window === window.top;
 
-    window.addEventListener("popstate", () => window.dispatchEvent(new Event("mf-locationchange")));
-    window.addEventListener("hashchange", () => window.dispatchEvent(new Event("mf-locationchange")));
-    window.addEventListener("mf-locationchange", () => handlePageNavigation());
+    // Hook History API for instant client-side SPA navigation (top frame only)
+    if (isTopFrame) {
+      try {
+        const origPush = history.pushState;
+        history.pushState = function (...args) {
+          const ret = origPush.apply(this, args);
+          window.dispatchEvent(new Event("mf-locationchange"));
+          return ret;
+        };
+        const origReplace = history.replaceState;
+        history.replaceState = function (...args) {
+          const ret = origReplace.apply(this, args);
+          window.dispatchEvent(new Event("mf-locationchange"));
+          return ret;
+        };
+      } catch (e) {}
 
-    // Listen for site-specific SPA events
-    window.addEventListener("yt-navigate-finish", () => handlePageNavigation(true));
-    window.addEventListener("yt-page-data-updated", () => {
-      throttledTitleUpdate();
-      throttledPanelUpdate();
-      fetchFormatsForCurrentVideo(true);
-    });
+      window.addEventListener("popstate", () => window.dispatchEvent(new Event("mf-locationchange")));
+      window.addEventListener("hashchange", () => window.dispatchEvent(new Event("mf-locationchange")));
+      window.addEventListener("mf-locationchange", () => handlePageNavigation());
 
-    // Observe YouTube watch metadata container for live title changes
-    // PERFORMANCE FIX: Only observe on YouTube, never observe document.body as fallback
-    const hostname = window.location.hostname || "";
-    if (hostname.includes("youtube.com")) {
-      const ytMetaTarget = document.querySelector("ytd-watch-metadata") || document.querySelector("#watch7-content");
-      if (ytMetaTarget) {
+      // Listen for site-specific SPA events (no heavy subtree MutationObserver on YouTube metadata!)
+      window.addEventListener("yt-navigate-finish", () => handlePageNavigation(true));
+      window.addEventListener("yt-page-data-updated", () => {
+        throttledTitleUpdate();
+        throttledPanelUpdate();
+        fetchFormatsForCurrentVideo(false, false);
+      });
+
+      // Fallback SPA URL check (top frame only)
+      setInterval(() => {
+        if (window.location.href !== currentTrackedUrl) {
+          handlePageNavigation();
+        }
+      }, 2500);
+
+      // Observe title tag for SPA dynamic page changes (throttled, top frame only)
+      const titleEl = document.querySelector("title");
+      if (titleEl) {
         new MutationObserver(() => {
           throttledTitleUpdate();
           throttledPanelUpdate();
-        }).observe(ytMetaTarget, { childList: true, subtree: true });
+        }).observe(titleEl, { childList: true, characterData: true, subtree: true });
       }
-    }
-
-    // PERFORMANCE FIX: Increase interval from 450ms to 2000ms — event-driven
-    // navigation detection (popstate, hashchange, mf-locationchange) handles most
-    // SPA transitions; this is only a safety-net fallback.
-    setInterval(() => {
-      if (window.location.href !== currentTrackedUrl) {
-        handlePageNavigation();
-      }
-    }, 2000);
-
-    // Request tab title from background immediately
-    safeSendMessage({ action: "GET_TAB_TITLE" }, (res) => {
-      if (res && res.title) {
-        cachedTabTitle = res.title;
-        updateHeaderTitle();
-        updatePanelContent();
-      }
-    });
-
-    // Observe title tag for SPA dynamic page changes (throttled)
-    const titleEl = document.querySelector("title");
-    if (titleEl) {
-      new MutationObserver(() => {
-        throttledTitleUpdate();
-        throttledPanelUpdate();
-      }).observe(titleEl, { childList: true, characterData: true, subtree: true });
     }
 
     // Listen for background script notifications about detected network streams
@@ -1186,19 +1169,21 @@
       }
     });
 
-    // Request already detected media streams for this tab from background
-    safeSendMessage({ action: "GET_TAB_MEDIA" }, (response) => {
-      if (response) {
-        if (response.tabTitle) {
-          cachedTabTitle = response.tabTitle;
+    // Only top frame queries already-detected tab media/title on startup (avoids N× iframe IPC spam)
+    if (isTopFrame) {
+      safeSendMessage({ action: "GET_TAB_MEDIA" }, (response) => {
+        if (response) {
+          if (response.tabTitle) {
+            cachedTabTitle = response.tabTitle;
+          }
+          if (Array.isArray(response.media) && response.media.length > 0) {
+            response.media.forEach(addStreamToList);
+            showFloatingPanel(activeVideoElement);
+          }
+          updatePanelContent();
         }
-        if (Array.isArray(response.media) && response.media.length > 0) {
-          response.media.forEach(addStreamToList);
-          showFloatingPanel(activeVideoElement);
-        }
-        updatePanelContent();
-      }
-    });
+      });
+    }
   }
 
   /**
@@ -1206,6 +1191,9 @@
    */
   function scanForMediaElements() {
     const videos = document.querySelectorAll("video");
+    if (videos.length > 0) {
+      ensureScrollListenersAttached();
+    }
     videos.forEach((video) => {
       if (video.__mf_bound__) return;
       video.__mf_bound__ = true;
@@ -1384,6 +1372,7 @@
     if (!floatingRoot) {
       createFloatingPanel();
     }
+    ensureScrollListenersAttached();
 
     // Attach to correct parent (handle fullscreen mode)
     const targetParent = document.fullscreenElement || document.body;
@@ -1594,7 +1583,7 @@
         }
         updateHeaderTitle();
         if (detectedFormats.length === 0) {
-          fetchFormatsForCurrentVideo(true);
+          fetchFormatsForCurrentVideo(true, true);
         }
       }
     });

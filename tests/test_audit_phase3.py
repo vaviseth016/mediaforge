@@ -83,6 +83,24 @@ def test_p2_extension_hardening_features_present() -> None:
     assert "pageVideosKey" in content
     assert "appendMultiVideoSection(list, pageVideos)" in content
 
+    # Browser performance optimizations (v1.2.1):
+    # 1. Native webRequest resource-type filter skips images/CSS/JS/fonts/pings
+    assert "WEB_REQUEST_TYPES" in bg
+    assert 'types: WEB_REQUEST_TYPES' in bg
+    # 2. Fast parallel localhost port discovery with single-flight coalescing
+    assert "Promise.all" in bg
+    assert "_activeHealthCheckPromise" in bg
+    # 3. content.js does not inject page_sniffer.js onto non-YouTube sites, defers yt-dlp probes
+    #    until user opens dropdown, and lazily attaches scroll listeners only when media exists
+    assert 'chrome.runtime.getURL("page_sniffer.js")' not in content
+    assert "allowBackendProbe" in content
+    assert "ensureScrollListenersAttached" in content
+    # 4. page_sniffer.js slims YouTube payloads and skips non-YouTube hosts
+    sniffer = (EXT_DIR / "page_sniffer.js").read_text(encoding="utf-8")
+    assert "slimPlayerPayload" in sniffer
+    assert 'host.includes("youtube.com")' in sniffer
+    assert "CustomEvent" not in sniffer
+
 
 def test_p2_bridge_http_focus_endpoint_emits_focus_action() -> None:
     import socket
