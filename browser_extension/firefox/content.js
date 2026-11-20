@@ -208,7 +208,11 @@
 
   /**
    * Resolve the specific post/reel/short/video permalink URL for a given <video> element
-   * when on a multi-video page or infinite-scroll feed (Facebook, TikTok, YouTube Shorts/Feed, Instagram, X).
+   * when on a multi-video page or infinite-scroll feed (Facebook, TikTok, YouTube Feed, Instagram, X).
+   *
+   * IMPORTANT: On dedicated single-video pages (especially YouTube /watch?v=..., /shorts/...,
+   * /live/..., /embed/...), NEVER walk up into #movie_player controls (like .ytp-next-button,
+   * endscreen cards, or sidebar recommendations) which contain links to DIFFERENT videos!
    */
   function resolveVideoPermalink(video) {
     const targetVideo = video || activeVideoElement;
@@ -219,6 +223,38 @@
       return pageUrl;
     }
 
+    const isYouTube = host.includes("youtube.com") || host.includes("youtu.be");
+
+    // 0. YouTube dedicated video pages (/watch?v=..., /shorts/..., /live/..., /embed/...):
+    //    Always return the current video's canonical URL unless the <video> is explicitly inside
+    //    a separate feed/recommendation preview card.
+    if (isYouTube) {
+      const previewCard = targetVideo.closest(
+        "ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-reel-item-renderer, ytd-playlist-video-renderer"
+      );
+      const pageVideoId = getYouTubeVideoIdFromUrl(pageUrl);
+      if (pageVideoId && !previewCard) {
+        return pageUrl;
+      }
+      if (previewCard) {
+        try {
+          const cardLink = previewCard.querySelector(
+            'a#thumbnail[href*="/watch?v="], a#video-title-link[href*="/watch?v="], a#video-title[href*="/watch?v="], a[href*="/shorts/"]'
+          );
+          if (cardLink && cardLink.href) {
+            const abs = new URL(cardLink.href, pageUrl);
+            if (abs.pathname.startsWith("/shorts/")) {
+              const sid = abs.pathname.split("/shorts/")[1]?.split("/")[0]?.split("?")[0];
+              if (sid) return `https://www.youtube.com/shorts/${sid}`;
+            }
+            const v = abs.searchParams.get("v");
+            if (v) return `https://www.youtube.com/watch?v=${v}`;
+          }
+        } catch (e) {}
+      }
+      return pageUrl;
+    }
+
     // 1. Direct non-blob video src (if it is an actual http(s) stream or media file)
     const directSrc = targetVideo.currentSrc || targetVideo.src || "";
     if (
@@ -226,8 +262,7 @@
       !directSrc.startsWith("blob:") &&
       !directSrc.startsWith("data:") &&
       (/\.(mp4|m3u8|mpd|webm|mkv|mov)(\?|$)/i.test(directSrc) ||
-        (!host.includes("youtube.com") &&
-          !host.includes("facebook.com") &&
+        (!host.includes("facebook.com") &&
           !host.includes("tiktok.com") &&
           !host.includes("instagram.com") &&
           !host.includes("x.com") &&
@@ -245,10 +280,16 @@
       }
     } catch (e) {}
 
-    // 2. If the browser address bar is ALREADY on a specific single-video/reel/short URL,
-    // check if we are in a multi-item scroll container first; if the container has its own link, prefer it.
+    // 2. For social media feeds (Facebook, TikTok, Instagram, X), scope lookup strictly to the
+    //    enclosing post/article card (max depth 8) so we never jump into sidebar recommendations.
+    const postContainer =
+      targetVideo.closest(
+        'article, [role="article"], [data-e2e="recommend-list-item-container"], [data-e2e="feed-item"]'
+      ) || null;
+    const stopNode = postContainer ? postContainer.parentElement : document.body;
+
     let node = targetVideo.parentElement;
-    for (let depth = 0; node && node !== document.body && depth < 15; depth++, node = node.parentElement) {
+    for (let depth = 0; node && node !== stopNode && node !== document.body && depth < 8; depth++, node = node.parentElement) {
       try {
         // Check data attributes on container
         const dataUrl =
@@ -260,7 +301,7 @@
           return dataUrl;
         }
 
-        // Site-specific permalink patterns inside the video's card container
+        // Site-specific permalink patterns inside the video's own post/card container
         if (host.includes("facebook.com") || host.includes("fb.watch")) {
           const fbLink = node.querySelector(
             'a[href*="/reel/"], a[href*="/videos/"], a[href*="/watch/?v="], a[href*="/watch?v="], a[href*="fb.watch/"]'
@@ -296,17 +337,6 @@
             if (authorPath && authorPath.startsWith("/@")) {
               return `https://www.tiktok.com${authorPath}/video/${vidAttr}`;
             }
-          }
-        } else if (host.includes("youtube.com")) {
-          const ytLink = node.querySelector('a[href*="/shorts/"], a#thumbnail[href*="/watch?v="], a[href*="/watch?v="]');
-          if (ytLink && ytLink.href) {
-            const abs = new URL(ytLink.href, pageUrl);
-            if (abs.pathname.startsWith("/shorts/")) {
-              const sid = abs.pathname.split("/shorts/")[1]?.split("/")[0]?.split("?")[0];
-              if (sid) return `https://www.youtube.com/shorts/${sid}`;
-            }
-            const v = abs.searchParams.get("v");
-            if (v) return `https://www.youtube.com/watch?v=${v}`;
           }
         } else if (host.includes("instagram.com")) {
           const igLink = node.querySelector('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"]');
@@ -402,15 +432,17 @@
    * Handles cross-origin iframes, SPAs (Nuxt/Next), and strips common site suffixes.
    */
   function getCleanTitle(video) {
-    const specificTitle = resolveVideoTitle(video || activeVideoElement);
-    let rawTitle = specificTitle || "";
-    const hostname = window.location.hostname || "";
+    const hostname = (window.location.hostname || "").toLowerCase();
+    let rawTitle = "";
 
-    // 1. YouTube: extract live DOM title element directly (guaranteed to be current video)
+    // 1. YouTube: ALWAYS read live watch/shorts title FIRST (never let generic ancestor
+    //    walks grab titles from sidebar recommendations or endscreen overlays!)
     if (hostname.includes("youtube.com") || hostname.includes("youtu.be")) {
       const ytTitleEl =
         document.querySelector("ytd-watch-metadata #title h1 yt-formatted-string") ||
         document.querySelector("h1.ytd-watch-metadata yt-formatted-string") ||
+        document.querySelector("ytd-reel-video-renderer[is-active] h2.title yt-formatted-string") ||
+        document.querySelector("ytd-reel-video-renderer[is-active] h2") ||
         document.querySelector("h1.title yt-formatted-string") ||
         document.querySelector("h1.ytd-watch-metadata") ||
         document.querySelector("ytd-video-primary-info-renderer h1.title");
@@ -419,6 +451,8 @@
       } else if (document.title && !document.title.startsWith("http")) {
         rawTitle = document.title;
       }
+    } else {
+      rawTitle = resolveVideoTitle(video || activeVideoElement) || "";
     }
 
     // 2. TikTok: extract live video description / title element
@@ -2335,6 +2369,7 @@
    */
   function sendBestStreamToApp(autoStart, allowPlaylist = false) {
     const host = (window.location.hostname || "").toLowerCase();
+    const isYouTube = host.includes("youtube.com") || host.includes("youtu.be");
     const isSupportedPlatform = KNOWN_YTDL_DOMAINS.some((d) => host.includes(d));
     const resolvedPermalink = resolveVideoPermalink(activeVideoElement);
 
@@ -2345,7 +2380,11 @@
 
     let targetUrl = "";
     let topContainer = "mp4";
-    if (isSupportedPlatform && resolvedPermalink && resolvedPermalink !== window.location.href) {
+    if (isYouTube && getYouTubeVideoIdFromUrl(window.location.href)) {
+      // On YouTube watch/shorts/live/embed pages, ALWAYS download the video currently open in the URL bar!
+      // Never override with stale detectedStreams (e.g. ads/previews) or player next-button links.
+      targetUrl = window.location.href;
+    } else if (isSupportedPlatform && resolvedPermalink && resolvedPermalink !== window.location.href) {
       // On social feeds (Facebook Reels, TikTok, Shorts, Instagram), prefer the resolved per-video permalink
       targetUrl = resolvedPermalink;
     } else if (validStreams.length > 0) {

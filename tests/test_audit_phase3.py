@@ -95,11 +95,91 @@ def test_p2_extension_hardening_features_present() -> None:
     assert 'chrome.runtime.getURL("page_sniffer.js")' not in content
     assert "allowBackendProbe" in content
     assert "ensureScrollListenersAttached" in content
-    # 4. page_sniffer.js slims YouTube payloads and skips non-YouTube hosts
+    # 4. page_sniffer.js slims YouTube payloads, skips non-YouTube hosts, and rejects stale videoId
     sniffer = (EXT_DIR / "page_sniffer.js").read_text(encoding="utf-8")
     assert "slimPlayerPayload" in sniffer
     assert 'host.includes("youtube.com")' in sniffer
     assert "CustomEvent" not in sniffer
+    assert "getCurrentUrlVideoId" in sniffer
+    assert "matchesCurrentUrl" in sniffer
+    # 5. YouTube watch page never hijacks URL from #movie_player .ytp-next-button / endscreen links
+    assert "if (pageVideoId && !previewCard)" in content
+    assert "if (isYouTube && getYouTubeVideoIdFromUrl(window.location.href))" in content
+
+
+def test_p2_youtube_watch_page_never_resolves_next_button_video() -> None:
+    """Verify resolveVideoPermalink returns current YouTube video, never .ytp-next-button."""
+    node_exe = ROOT / "packaging" / "tools" / "node.exe"
+    if not node_exe.is_file():
+        pytest.skip("Bundled node.exe not present in packaging/tools")
+
+    # Extract getYouTubeVideoIdFromUrl and resolveVideoPermalink directly from content.js and run in Node
+    script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const fn1Match = src.match(/function getYouTubeVideoIdFromUrl\(url\)[\s\S]*?\n  \}/);
+const fn2Match = src.match(/function resolveVideoPermalink\(video\)[\s\S]*?\n  \}/);
+if (!fn1Match || !fn2Match) throw new Error('Could not extract functions');
+
+global.window = {
+  location: {
+    hostname: 'www.youtube.com',
+    href: 'https://www.youtube.com/watch?v=CURRENT_VIDEO_A&list=RD123'
+  }
+};
+global.document = { body: {} };
+let activeVideoElement = null;
+
+eval(fn1Match[0]);
+eval(fn2Match[0]);
+
+// Simulate YouTube #movie_player with .ytp-next-button pointing to a DIFFERENT video!
+const moviePlayer = {
+  parentElement: document.body,
+  getAttribute: () => '',
+  querySelector: (sel) => ({ href: 'https://www.youtube.com/watch?v=WRONG_NEXT_VIDEO_B' }),
+};
+const videoEl = {
+  isConnected: true,
+  currentSrc: 'blob:https://www.youtube.com/uuid-1234',
+  src: '',
+  parentElement: moviePlayer,
+  closest: () => null,
+  querySelector: () => null,
+};
+
+const resolved = resolveVideoPermalink(videoEl);
+if (resolved !== 'https://www.youtube.com/watch?v=CURRENT_VIDEO_A&list=RD123') {
+  throw new Error('Expected CURRENT_VIDEO_A, got: ' + resolved);
+}
+
+// Simulate YouTube Home feed preview card -> MUST resolve the preview card's video!
+global.window.location.href = 'https://www.youtube.com/';
+const cardEl = {
+  querySelector: () => ({ href: 'https://www.youtube.com/watch?v=FEED_CARD_VIDEO_C' }),
+};
+const feedVideoEl = {
+  isConnected: true,
+  currentSrc: 'blob:https://www.youtube.com/uuid-5678',
+  src: '',
+  parentElement: cardEl,
+  closest: () => cardEl,
+  querySelector: () => null,
+};
+const feedResolved = resolveVideoPermalink(feedVideoEl);
+if (feedResolved !== 'https://www.youtube.com/watch?v=FEED_CARD_VIDEO_C') {
+  throw new Error('Expected FEED_CARD_VIDEO_C, got: ' + feedResolved);
+}
+console.log('OK');
+"""
+    completed = subprocess.run(
+        [str(node_exe), "-e", script, str(EXT_DIR / "content.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, f"Node test failed: {completed.stderr}\n{completed.stdout}"
+    assert "OK" in completed.stdout
 
 
 def test_p2_bridge_http_focus_endpoint_emits_focus_action() -> None:

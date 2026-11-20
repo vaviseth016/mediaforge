@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MediaForge Video Downloader",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "IDM-style video stream sniffer and floating download panel for Brave, Chrome, Edge, Opera, Vivaldi & Firefox.",
   "permissions": [
     "alarms",

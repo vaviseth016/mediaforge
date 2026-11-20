@@ -23,6 +23,27 @@
   let lastDispatchedVideoId = "";
   let lastDispatchedTime = 0;
 
+  function getCurrentUrlVideoId() {
+    try {
+      const parsed = new URL(window.location.href);
+      const v = parsed.searchParams.get("v");
+      if (v) return v;
+      if (parsed.pathname.startsWith("/shorts/")) {
+        return parsed.pathname.split("/shorts/")[1]?.split("/")[0]?.split("?")[0] || "";
+      }
+      if (parsed.pathname.startsWith("/embed/")) {
+        return parsed.pathname.split("/embed/")[1]?.split("/")[0]?.split("?")[0] || "";
+      }
+      if (parsed.pathname.startsWith("/live/")) {
+        return parsed.pathname.split("/live/")[1]?.split("/")[0]?.split("?")[0] || "";
+      }
+      if (parsed.hostname.includes("youtu.be")) {
+        return parsed.pathname.slice(1).split("?")[0] || "";
+      }
+    } catch (e) {}
+    return "";
+  }
+
   function slimPlayerPayload(data) {
     const vd = data.videoDetails || {};
     const sd = data.streamingData || {};
@@ -43,6 +64,11 @@
     if (!data || typeof data !== "object" || !data.streamingData) return;
 
     const currentId = (data.videoDetails && data.videoDetails.videoId) || "";
+    const urlVideoId = getCurrentUrlVideoId();
+    // Guard against stale ytInitialPlayerResponse / background pre-fetches from a different video
+    if (urlVideoId && currentId && currentId !== urlVideoId) {
+      return;
+    }
     const now = Date.now();
 
     // Skip duplicate dispatches for the same video ID unless explicitly forced
@@ -152,12 +178,22 @@
   };
 
   // === 3. Direct Player and Object Inspection ===
+  function matchesCurrentUrl(resp) {
+    if (!resp || !resp.streamingData) return false;
+    const urlVideoId = getCurrentUrlVideoId();
+    const respId = (resp.videoDetails && resp.videoDetails.videoId) || "";
+    if (urlVideoId && respId && respId !== urlVideoId) {
+      return false;
+    }
+    return true;
+  }
+
   function checkExistingPlayer(force = false) {
     try {
       const player = document.getElementById("movie_player");
       if (player && typeof player.getPlayerResponse === "function") {
         const resp = player.getPlayerResponse();
-        if (resp && resp.streamingData) {
+        if (matchesCurrentUrl(resp)) {
           broadcastPlayerData(resp, "movie_player", force);
           return true;
         }
@@ -171,7 +207,7 @@
           resp = JSON.parse(resp);
         } catch (e) {}
       }
-      if (resp && resp.streamingData) {
+      if (matchesCurrentUrl(resp)) {
         broadcastPlayerData(resp, "ytInitialPlayerResponse", force);
         return true;
       }
@@ -186,7 +222,7 @@
             resp = JSON.parse(resp);
           } catch (e) {}
         }
-        if (resp && resp.streamingData) {
+        if (matchesCurrentUrl(resp)) {
           broadcastPlayerData(resp, "ytplayer.config", force);
           return true;
         }
@@ -209,9 +245,16 @@
     );
   }
 
-  // YouTube SPA Dynamic Navigation Listener (single non-redundant check)
+  // YouTube SPA Dynamic Navigation Listener (clear stale store immediately so old video data never leaks)
   window.addEventListener("yt-navigate-finish", () => {
     lastDispatchedVideoId = "";
+    try {
+      const storeEl = document.getElementById("__mediaforge_player_store__");
+      if (storeEl) {
+        storeEl.textContent = "";
+        storeEl.removeAttribute("data-video-id");
+      }
+    } catch (e) {}
     if (!checkExistingPlayer(false)) {
       setTimeout(() => checkExistingPlayer(false), 350);
     }
