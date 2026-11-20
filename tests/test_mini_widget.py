@@ -106,8 +106,12 @@ def test_mini_widget_10_files_pill_drawer_sorting_and_controls(qt_app: QApplicat
     widget = MiniProgressWidget(mode="auto", fullscreen_checker=lambda: False)
     widget.set_main_window_visible(False)
 
-    jobs = [
-        _make_job("done-1", "Completed Video.mp4", "completed", 100.0, output_path="C:/tmp/a.mp4"),
+    # Simulate 52 historical completed items from previous sessions + 9 active/queued/paused/failed items
+    old_completed = [
+        _make_job(f"old-done-{i}", f"Old Clip {i}.mp4", "completed", 100.0, output_path=f"C:/tmp/old{i}.mp4")
+        for i in range(52)
+    ]
+    live_jobs = [
         _make_job("fail-1", "Broken Stream.mp4", "failed", 15.0, error="HTTP 403 Forbidden"),
         _make_job("pause-1", "Paused Archive.zip", "paused", 40.0),
         _make_job("dl-1", "Movie Part 1.mp4", "downloading", 60.0, speed=5 * 1024 * 1024, eta=30),
@@ -118,23 +122,25 @@ def test_mini_widget_10_files_pill_drawer_sorting_and_controls(qt_app: QApplicat
         _make_job("q-3", "Queued 3.mp4", "queued", 0.0),
         _make_job("q-4", "Queued 4.mp4", "queued", 0.0),
     ]
-    widget.update_jobs(jobs)
+    widget.update_jobs(old_completed + live_jobs)
 
     assert widget.isVisible() is True
     assert not widget.is_expanded
-    # Pill shows active count (3/10) and aggregate speed (10.0 MB/s)
-    assert "3/10" in widget._pill_label.text()
+    # Pill counts ONLY the 9 live batch items (never the 52 old completed items!)
+    assert "3/9" in widget._pill_label.text()
+    assert "52" not in widget._pill_label.text()
     assert "10.0 MB/s" in widget._pill_label.text()
 
-    # Expand drawer and verify all 10 rows sorted (downloading first, completed last)
+    # Expand drawer and verify ONLY the 9 actionable rows are rendered (zero completed history rows)
     widget.set_expanded(True)
     assert widget.is_expanded is True
     assert widget.height() >= 176
-    assert len(widget._rows) == 10
+    assert len(widget._rows) == 9
+    assert "old-done-0" not in widget._rows
     first_widget = widget._rows_layout.itemAt(0).widget()
-    last_row_widget = widget._rows_layout.itemAt(9).widget()
+    last_row_widget = widget._rows_layout.itemAt(8).widget()
     assert getattr(first_widget, "job_id", "").startswith("dl-")
-    assert getattr(last_row_widget, "job_id", "") == "done-1"
+    assert getattr(last_row_widget, "job_id", "") == "fail-1"
 
     # Collapse back to compact pill and verify exact compact pill height (no leftover drawer height)
     widget.set_expanded(False)
@@ -198,6 +204,8 @@ def test_mini_widget_auto_hide_pauses_on_hover_and_stays_open_on_failure(
     widget.update_jobs([_make_job("j1", "Clip.mp4", "completed", 100.0, output_path="C:/tmp/c.mp4")])
     assert widget.isVisible() is True
     assert widget.auto_hide_timer_active is True
+    assert widget._pill_label.text() == "1 completed"
+    assert len(widget._rows) == 0
 
     # Hover pauses auto-hide; leaving resumes it
     widget.enterEvent(QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
@@ -220,6 +228,8 @@ def test_mini_widget_auto_hide_pauses_on_hover_and_stays_open_on_failure(
     assert widget.isVisible() is True
     assert widget.auto_hide_timer_active is False
     assert widget._retry_failed_btn.isHidden() is False
+    assert widget._pill_label.text() == "1 failed"
+    assert list(widget._rows.keys()) == ["j2"]
 
     retried_all = []
     widget.retry_failed_requested.connect(lambda: retried_all.append(True))

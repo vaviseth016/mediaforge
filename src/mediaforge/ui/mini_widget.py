@@ -437,9 +437,11 @@ class MiniProgressWidget(QWidget):
         self._is_dragging: bool = False
         self._drag_started_on_pill: bool = False
 
-        # Job snapshot & row widget cache
+        # Job snapshot & row widget cache (only actionable rows: active/queued/paused/failed)
         self._snapshots: list[dict[str, Any]] = []
         self._rows: dict[str, _MiniJobRow] = {}
+        self._session_job_ids: set[str] = set()
+        self._session_completed_ids: set[str] = set()
         self._latest_folder: str = ""
         self._has_active_or_queued: bool = False
         self._has_paused: bool = False
@@ -858,6 +860,11 @@ class MiniProgressWidget(QWidget):
         self._manual_pinned = False
         self._auto_hide_timer.stop()
         self._dnd_timer.stop()
+        if not self._has_active_or_queued and not self._has_paused:
+            self._completion_banner_active = False
+            self._had_active_session = False
+            self._session_job_ids.clear()
+            self._session_completed_ids.clear()
         self.hide()
 
     def set_expanded(self, expanded: bool) -> None:
@@ -875,12 +882,11 @@ class MiniProgressWidget(QWidget):
     # ── Live Queue Updates ─────────────────────────────────────────────────
 
     def update_jobs(self, snapshots: Sequence[Mapping[str, Any]]) -> None:
-        """Refresh pill summary, drawer rows, and auto-show / auto-hide lifecycle."""
+        """Refresh pill summary, actionable drawer rows (active/queued/paused/failed), and lifecycle."""
         ordered = sorted(
             (dict(s) for s in snapshots if s.get("id")),
             key=lambda s: _state_sort_rank(str(s.get("state") or "").lower()),
         )
-        self._snapshots = ordered
 
         active = [s for s in ordered if str(s.get("state") or "").lower() in _ACTIVE_STATES]
         queued = [s for s in ordered if str(s.get("state") or "").lower() in _QUEUED_STATES]
@@ -888,34 +894,58 @@ class MiniProgressWidget(QWidget):
         failed = [s for s in ordered if str(s.get("state") or "").lower() in _FAILED_STATES]
         completed = [s for s in ordered if str(s.get("state") or "").lower() in _COMPLETED_STATES]
 
+        # Track ONLY jobs that ran during the current download session so old historical
+        # completed entries restored from SQLite never bloat the Mini Widget or skew counts.
+        existing_ids = {str(s["id"]) for s in ordered}
+        self._session_job_ids.intersection_update(existing_ids)
+        self._session_completed_ids.intersection_update(existing_ids)
+
+        for s in active + queued + paused:
+            jid = str(s["id"])
+            self._session_job_ids.add(jid)
+            self._session_completed_ids.discard(jid)
+        for s in failed:
+            jid = str(s["id"])
+            self._session_completed_ids.discard(jid)
+        for s in completed:
+            jid = str(s["id"])
+            if jid in self._session_job_ids:
+                self._session_completed_ids.add(jid)
+
+        session_completed = [s for s in completed if str(s["id"]) in self._session_completed_ids]
+        # Drawer displays ONLY actionable rows (downloading, queued, paused, failed — never completed history)
+        actionable_rows = active + queued + paused + failed
+        self._snapshots = actionable_rows
+
         prev_had_active = self._has_active_or_queued or self._has_paused
         self._has_active_or_queued = bool(active or queued)
         self._has_paused = bool(paused)
         self._failed_count = len(failed)
-        self._completed_count = len(completed)
+        self._completed_count = len(session_completed)
 
         # Remember latest destination folder for quick Open Folder button
-        for group in (completed, active, queued, paused, failed):
+        for group in (session_completed, active, queued, paused, failed, completed):
             if group:
                 candidate = str(group[0].get("output_path") or group[0].get("destination") or "")
                 if candidate:
                     self._latest_folder = candidate
                     break
 
-        total_tracked = len(active) + len(queued) + len(paused) + len(completed) + len(failed)
+        batch_items = actionable_rows + session_completed
+        total_tracked = len(batch_items)
         total_speed = sum(
             float(s.get("speed") or 0.0)
             for s in active
             if isinstance(s.get("speed"), (int, float))
         )
 
-        # Aggregate progress percentage across batch
+        # Aggregate progress percentage across current batch only (excluding historical completed items)
         if total_tracked > 0:
             pct_sum = sum(
                 100.0
                 if str(s.get("state") or "").lower() in _COMPLETED_STATES
                 else max(0.0, min(100.0, float(s.get("progress") or 0.0)))
-                for s in ordered
+                for s in batch_items
             )
             agg_pct = int(round(pct_sum / total_tracked))
         else:
@@ -964,19 +994,21 @@ class MiniProgressWidget(QWidget):
             self._completion_banner_active = True
             self._auto_hide_timer.stop()
             pill_bar_color = colors.danger
-            if completed:
+            if session_completed:
                 summary = tr(
-                    "{done} done · {failed} failed", done=len(completed), failed=len(failed)
+                    "{done} done · {failed} failed",
+                    done=len(session_completed),
+                    failed=len(failed),
                 )
             else:
                 summary = tr("{failed} failed", failed=len(failed))
             self._pill_label.setText(summary)
             self._drawer_title.setText(tr("Action Needed"))
             self._drawer_subtitle.setText(summary)
-        elif completed and self._had_active_session:
+        elif session_completed and self._had_active_session:
             self._completion_banner_active = True
             pill_bar_color = colors.success
-            summary = tr("{count} completed", count=len(completed))
+            summary = tr("{count} completed", count=len(session_completed))
             self._pill_label.setText(summary)
             self._drawer_title.setText(tr("Downloads Complete"))
             self._drawer_subtitle.setText(summary)
@@ -991,27 +1023,37 @@ class MiniProgressWidget(QWidget):
             self._drawer_title.setText(APP_DISPLAY_NAME)
             self._drawer_subtitle.setText(tr("Drag & drop any link here"))
 
-        self._pill_progress.setValue(100 if (completed and not active and not queued and not paused) else agg_pct)
+        self._pill_progress.setValue(
+            100 if (session_completed and not active and not queued and not paused and not failed) else agg_pct
+        )
         self._pill_progress.setStyleSheet(
             f"QProgressBar#MiniPillProgress {{ background: {colors.border}; border: none; border-radius: 1.5px; }}"
             f"QProgressBar#MiniPillProgress::chunk {{ background: {pill_bar_color}; border-radius: 1.5px; }}"
         )
 
+        # Update empty hint text when no actionable rows are displayed
+        if not actionable_rows and session_completed and self._had_active_session:
+            self._empty_label.setText(
+                tr("All {n} download(s) finished — click Open Folder to view", n=len(session_completed))
+            )
+        else:
+            self._empty_label.setText(tr("Drag & drop a link here to start downloading"))
+
         # Update footer
-        show_footer = bool(failed or (completed and not active and not queued))
+        show_footer = bool(failed or (session_completed and self._had_active_session and not active and not queued))
         self._footer.setVisible(show_footer)
         self._retry_failed_btn.setVisible(bool(failed))
         if failed:
             self._retry_failed_btn.setText(tr("Retry Failed ({n})", n=len(failed)))
             self._footer_status.setText(tr("{n} failed", n=len(failed)))
-        elif completed:
-            self._footer_status.setText(tr("{n} completed", n=len(completed)))
+        elif session_completed:
+            self._footer_status.setText(tr("{n} completed", n=len(session_completed)))
         else:
             self._footer_status.setText("")
 
         self._pause_resume_all_btn.setVisible(bool(active or queued or paused))
         self._sync_icons()
-        self._sync_rows(ordered, colors)
+        self._sync_rows(actionable_rows, colors)
 
         if self._expanded:
             self._sync_geometry_for_state(
@@ -1122,6 +1164,8 @@ class MiniProgressWidget(QWidget):
             return
         self._completion_banner_active = False
         self._had_active_session = False
+        self._session_job_ids.clear()
+        self._session_completed_ids.clear()
         self._evaluate_visibility()
 
     def _on_pause_resume_all_clicked(self) -> None:
