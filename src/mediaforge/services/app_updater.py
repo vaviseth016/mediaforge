@@ -116,15 +116,17 @@ class AppUpdateService:
                 payload = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
         except HTTPError as exc:
             if exc.code == 404:
+                hint = (
+                    "Configure your GitHub Releases repository (owner/repo) in Settings → Advanced → App Update Repository."
+                    if target_repo == DEFAULT_GITHUB_RELEASE_REPO
+                    else f"No published release found yet at {target_repo}."
+                )
                 return AppUpdateCheckResult(
                     current_version=current_version,
                     latest_version=current_version,
                     update_available=False,
                     release=None,
-                    message=(
-                        f"You are running MediaForge v{current_version}. "
-                        f"(No newer release published at {target_repo})"
-                    ),
+                    message=f"You are running MediaForge v{current_version}. ({hint})",
                 )
             return AppUpdateCheckResult(
                 current_version=current_version,
@@ -280,15 +282,41 @@ class AppUpdateService:
 
     @staticmethod
     def launch_installer_upgrade(installer_path: Path, *, silent: bool = True) -> bool:
-        """Spawn the downloaded Windows installer to upgrade MediaForge in-place."""
+        """Spawn the downloaded Windows installer to upgrade MediaForge in-place.
+
+        Uses ShellExecuteW on Windows so UAC elevation prompts work reliably when upgrading
+        a per-machine installation under C:\\Program Files (avoids WinError 740).
+        """
         target = Path(installer_path).expanduser().resolve()
         if not target.is_file():
             return False
 
-        cmd = [str(target)]
+        extra_args: list[str] = []
         if silent and target.suffix.lower() == ".exe":
-            cmd.extend(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+            extra_args = ["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]
 
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                params = " ".join(extra_args) if extra_args else None
+                rc = int(
+                    ctypes.windll.shell32.ShellExecuteW(
+                        None,
+                        "open",
+                        str(target),
+                        params,
+                        str(target.parent),
+                        1,  # SW_SHOWNORMAL
+                    )
+                )
+                if rc > 32:
+                    return True
+                logger.warning("ShellExecuteW returned %d for %s; falling back to Popen", rc, target)
+            except Exception as exc:
+                logger.debug("ShellExecuteW unavailable for %s: %s", target, exc)
+
+        cmd = [str(target), *extra_args]
         try:
             subprocess.Popen(cmd, close_fds=True)
             return True

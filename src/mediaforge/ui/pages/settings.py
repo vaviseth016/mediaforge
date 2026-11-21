@@ -459,6 +459,11 @@ class SettingsPage(QWidget):
         self.auto_update_engine.setToolTip(
             "Automatically check and hot-update yt-dlp and gallery-dl from PyPI on startup."
         )
+        self.release_repo = QLineEdit()
+        self.release_repo.setPlaceholderText("owner/mediaforge-releases")
+        self.release_repo.setToolTip(
+            "Public GitHub repository (owner/repo) hosting MediaForge Releases installers for Check for App Updates."
+        )
         tools = QWidget()
         tool_row = QHBoxLayout(tools)
         tool_row.setContentsMargins(0, 0, 0, 0)
@@ -489,6 +494,7 @@ class SettingsPage(QWidget):
             SettingsCard(tr("Temporary Directory"), tr("Working storage directory for downloading partial video chunks"), self.temp_directory, icon_name="folder"),
             SettingsCard(tr("Custom Engine Arguments"), tr("Additional CLI arguments passed directly to yt-dlp"), self.extra_args, icon_name="sliders"),
             SettingsCard(tr("Auto-Update Extraction Engine"), tr("Automatically hot-update yt-dlp and gallery-dl from PyPI on startup"), self.auto_update_engine, icon_name="refresh"),
+            SettingsCard(tr("App Update Repository"), tr("GitHub Releases repository (owner/repo) used by Check for App Updates"), self.release_repo, icon_name="sites"),
             SettingsCard(tr("Diagnostic Logging"), tr("Write detailed technical diagnostics to local log file"), self.debug_logging, icon_name="file"),
             SettingsCard(tr("Maintenance Utilities"), tr("Update core binaries, purge cache, or export diagnostic logs"), tools, icon_name="refresh"),
         ]
@@ -553,6 +559,7 @@ class SettingsPage(QWidget):
         )
         self.debug_logging.setChecked(bool(_value(settings, "debug_logging", False)))
         self.auto_update_engine.setChecked(bool(_value(settings, "auto_update_engine", True)))
+        self.release_repo.setText(str(_value(settings, "release_repo", "") or ""))
 
     @staticmethod
     def _set_combo(combo: QComboBox, value: object) -> None:
@@ -607,6 +614,7 @@ class SettingsPage(QWidget):
             ],
             "debug_logging": self.debug_logging.isChecked(),
             "auto_update_engine": self.auto_update_engine.isChecked(),
+            "release_repo": self.release_repo.text().strip() or None,
         }
 
     def show_saved(self, message: str = "") -> None:

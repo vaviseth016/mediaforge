@@ -18,6 +18,12 @@ from mediaforge.core.config import Settings, SettingsStore
 from mediaforge.core.logging import configure_logging
 from mediaforge.core.paths import AppPaths
 from mediaforge.database.database import Database
+from mediaforge.services.engine_updater import activate_hot_swapped_engines
+
+# Ensure hot-swapped yt-dlp / gallery-dl wheels in EnginePackages take precedence
+# over bundled/frozen versions BEFORE ApplicationController or extractors import them.
+activate_hot_swapped_engines()
+
 from mediaforge.ui.controller import ApplicationController
 from mediaforge.ui.dialogs import FirstRunWizard
 from mediaforge.ui.i18n import set_language, tr

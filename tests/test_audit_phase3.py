@@ -1064,3 +1064,90 @@ def test_p2_extension_v125_passes_filesize_and_uses_instant_popup_formats() -> N
     assert (EXT_DIR / "background.js").read_text(encoding="utf-8") == (
         EXT_DIR / "firefox" / "background.js"
     ).read_text(encoding="utf-8")
+
+
+def test_p2_engine_updater_handles_large_pypi_json_calver_and_offline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import json
+    import sys
+    import types
+    from mediaforge.services import engine_updater as eu
+
+    # 1. Zero-padded CalVer vs PEP 440 equality (prevents infinite false updates Jan-Sep)
+    assert eu.is_newer_version("2026.03.17", "2026.3.17") is False
+    assert eu.is_newer_version("2026.03.17", "2026.3.18") is True
+    assert eu.is_newer_version("2026.10.26", "2026.10.26") is False
+
+    # 2. Large >512 KB PyPI JSON response (yt-dlp is ~1.24 MB) must NOT be truncated
+    big_payload = json.dumps(
+        {
+            "info": {"version": "2026.11.21"},
+            "releases": {f"2020.01.{i:02d}": [{"comment": "x" * 2048}] for i in range(400)},
+            "urls": [],
+        }
+    ).encode("utf-8")
+    assert len(big_payload) > 800_000
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.close()
+
+    monkeypatch.setattr(eu, "urlopen", lambda *_a, **_kw: _FakeResp(big_payload))
+    meta = eu.EngineUpdateService.fetch_pypi_release_metadata("yt-dlp")
+    assert meta is not None
+    assert meta["info"]["version"] == "2026.11.21"
+
+    # 3. Offline check returns clean failure report instead of running pip/wheel install
+    svc = eu.EngineUpdateService(engine_packages_dir=tmp_path / "engines")
+    monkeypatch.setattr(eu.EngineUpdateService, "fetch_latest_pypi_version", classmethod(lambda cls, pkg, **kw: None))
+    report = svc.update_engines(("yt-dlp",))
+    assert report.success is False
+    assert "internet connection" in report.message.lower()
+
+    # 4. _reload_engine_modules evicts submodules cleanly
+    sys.modules["fake_engine_pkg"] = types.ModuleType("fake_engine_pkg")
+    sys.modules["fake_engine_pkg.sub"] = types.ModuleType("fake_engine_pkg.sub")
+    try:
+        eu.EngineUpdateService._reload_engine_modules(("fake-engine-pkg",))
+        assert "fake_engine_pkg.sub" not in sys.modules
+    finally:
+        sys.modules.pop("fake_engine_pkg", None)
+        sys.modules.pop("fake_engine_pkg.sub", None)
+
+
+def test_p2_app_updater_uses_shellexecute_on_windows_and_guides_repo_setup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ctypes
+    from unittest.mock import MagicMock
+    from urllib.error import HTTPError
+    from mediaforge.services import app_updater as au
+
+    # 1. Default placeholder repo 404 gives actionable Settings guidance
+    def _raise_404(*_a: object, **_kw: object) -> object:
+        raise HTTPError("https://api.github.com/...", 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(au, "urlopen", _raise_404)
+    svc = au.AppUpdateService(updates_dir=tmp_path)
+    res = svc.check_for_app_update()
+    assert res.update_available is False
+    assert res.error is None
+    assert "Settings" in res.message
+
+    # 2. Windows launch_installer_upgrade prefers ShellExecuteW for UAC safety
+    fake_exe = tmp_path / "MediaForge-0.2.0-Setup.exe"
+    fake_exe.write_bytes(b"MZ")
+    mock_shell = MagicMock(return_value=42)
+    if hasattr(ctypes, "windll"):
+        monkeypatch.setattr(ctypes.windll.shell32, "ShellExecuteW", mock_shell)
+        assert svc.launch_installer_upgrade(fake_exe, silent=True) is True
+        mock_shell.assert_called_once()
+        args = mock_shell.call_args.args
+        assert args[1] == "open"
+        assert str(fake_exe.resolve()) == args[2]
+        assert "/SILENT" in str(args[3])

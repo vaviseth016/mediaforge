@@ -74,13 +74,22 @@ def is_newer_version(installed: str | None, latest: str | None) -> bool:
         return False
     if not installed:
         return True
-    if installed.strip() == latest.strip():
+    inst_clean = installed.strip()
+    lat_clean = latest.strip()
+    if inst_clean == lat_clean:
         return False
-    inst_tuple = _normalize_version_tuple(installed)
-    lat_tuple = _normalize_version_tuple(latest)
-    if inst_tuple and lat_tuple and inst_tuple != lat_tuple:
-        return lat_tuple > inst_tuple
-    return installed.strip() != latest.strip()
+    inst_tuple = _normalize_version_tuple(inst_clean)
+    lat_tuple = _normalize_version_tuple(lat_clean)
+    if inst_tuple and lat_tuple:
+        if inst_tuple != lat_tuple:
+            return lat_tuple > inst_tuple
+        # Equal numeric tuples (e.g. yt-dlp CalVer "2026.03.17" vs PyPI PEP 440 "2026.3.17")
+        # are the same release unless one has a pre/post/dev suffix.
+        inst_pure = all(part.isdigit() for part in inst_clean.split("."))
+        lat_pure = all(part.isdigit() for part in lat_clean.split("."))
+        if inst_pure and lat_pure:
+            return False
+    return inst_clean != lat_clean
 
 
 def activate_hot_swapped_engines(target_dir: Path | None = None) -> Path | None:
@@ -161,7 +170,10 @@ class EngineUpdateService:
         )
         try:
             with urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
+                # yt-dlp's PyPI JSON payload exceeds 1.2 MB due to full release history;
+                # cap at 10 MB so valid metadata is never truncated mid-JSON.
+                raw = resp.read(10 * 1024 * 1024)
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
                 if isinstance(payload, dict):
                     return payload
         except Exception as exc:
@@ -264,7 +276,7 @@ class EngineUpdateService:
             tmp_wheel.unlink(missing_ok=True)
 
         activate_hot_swapped_engines(dest_dir)
-        self._reload_engine_modules()
+        self._reload_engine_modules((package,))
         return version or (self.get_installed_version(package) or "updated")
 
     def check_for_updates(
@@ -298,13 +310,24 @@ class EngineUpdateService:
     ) -> EngineUpdateReport:
         """Check for updates and upgrade out-of-date extraction engines."""
         initial = self.check_for_updates(packages)
-        targets = [
-            item.package
-            for item in initial
-            if force or item.update_available or item.latest_version is None
-        ]
+        unreachable = [item.package for item in initial if item.latest_version is None]
+        if force:
+            targets = [item.package for item in initial]
+        else:
+            targets = [item.package for item in initial if item.update_available]
 
         if not targets:
+            if unreachable and not force:
+                return EngineUpdateReport(
+                    success=False,
+                    results=initial,
+                    updated_packages=(),
+                    message=(
+                        "Could not reach PyPI to check for extraction engine updates. "
+                        "Check your internet connection and try again."
+                    ),
+                    details="Unreachable packages: " + ", ".join(unreachable),
+                )
             summary = ", ".join(
                 f"{item.package} {item.installed_version or 'installed'}" for item in initial
             )
@@ -448,14 +471,20 @@ class EngineUpdateService:
         )
 
     @staticmethod
-    def _reload_engine_modules() -> None:
+    def _reload_engine_modules(packages: Sequence[str] = DEFAULT_ENGINE_PACKAGES) -> None:
+        """Evict cached engine submodules so hot-swapped wheels on sys.path[0] take effect live."""
         importlib.invalidate_caches()
-        for mod_name in ("yt_dlp.version", "yt_dlp", "gallery_dl.version", "gallery_dl"):
-            if mod_name in sys.modules:
-                try:
-                    importlib.reload(sys.modules[mod_name])
-                except Exception:
-                    pass
+        prefixes = tuple(pkg.replace("-", "_") for pkg in packages)
+        loaded_roots = [root for root in prefixes if root in sys.modules]
+        for mod_name in list(sys.modules):
+            if any(mod_name == root or mod_name.startswith(f"{root}.") for root in prefixes):
+                sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
+        for root in loaded_roots:
+            try:
+                importlib.import_module(root)
+            except Exception:
+                pass
 
 
 __all__ = [
