@@ -460,7 +460,7 @@ class SettingsPage(QWidget):
             "Automatically check and hot-update yt-dlp and gallery-dl from PyPI on startup."
         )
         self.release_repo = QLineEdit()
-        self.release_repo.setPlaceholderText("owner/mediaforge-releases")
+        self.release_repo.setPlaceholderText("vaviseth016/mediaforge")
         self.release_repo.setToolTip(
             "Public GitHub repository (owner/repo) hosting MediaForge Releases installers for Check for App Updates."
         )

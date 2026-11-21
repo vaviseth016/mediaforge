@@ -116,17 +116,16 @@ class AppUpdateService:
                 payload = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
         except HTTPError as exc:
             if exc.code == 404:
-                hint = (
-                    "Configure your GitHub Releases repository (owner/repo) in Settings → Advanced → App Update Repository."
-                    if target_repo == DEFAULT_GITHUB_RELEASE_REPO
-                    else f"No published release found yet at {target_repo}."
-                )
                 return AppUpdateCheckResult(
                     current_version=current_version,
                     latest_version=current_version,
                     update_available=False,
                     release=None,
-                    message=f"You are running MediaForge v{current_version}. ({hint})",
+                    message=(
+                        f"You are running MediaForge v{current_version}. "
+                        f"(No published release found yet at {target_repo}; "
+                        f"configurable in Settings → Advanced → App Update Repository.)"
+                    ),
                 )
             return AppUpdateCheckResult(
                 current_version=current_version,

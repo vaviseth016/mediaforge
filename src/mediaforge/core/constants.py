@@ -10,7 +10,7 @@ SETTINGS_FILENAME = "settings.json"
 LOG_FILENAME = "mediaforge.log"
 PORTABLE_MARKER_FILENAME = "portable.mode"
 PORTABLE_DATA_DIRECTORY = "MediaForgeData"
-DEFAULT_GITHUB_RELEASE_REPO = "mediaforge-org/mediaforge-releases"
+DEFAULT_GITHUB_RELEASE_REPO = "vaviseth016/mediaforge"
 
 TERMINAL_JOB_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 RESTORABLE_JOB_STATES = frozenset(
