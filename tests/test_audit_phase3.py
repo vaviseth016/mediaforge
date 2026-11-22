@@ -1214,3 +1214,124 @@ def test_p2_gallery_dl_cookies_use_extractor_path_and_list_and_survive_none_stdo
     assert res.error.category is ErrorCategory.AUTHENTICATION_REQUIRED
     assert "X (Twitter)" in res.error.message
     assert "Unavailable" in (res.error.technical_details or "")
+
+
+def test_p2_mixed_carousel_fixes_tiktok_short_ig_multislide_and_cdn_slides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from mediaforge.downloader import gallery_dl_backend as gdl
+    from mediaforge.downloader.models import (
+        DownloadOptions,
+        DownloadRequest,
+        MediaType,
+        ResultStatus,
+    )
+
+    # 1. TikTok short URL detection + redirect expansion to /photo/
+    assert gdl.is_tiktok_short_url("https://vt.tiktok.com/ZSabc123/") is True
+    assert gdl.is_tiktok_short_url("https://vm.tiktok.com/ZMxyz987/") is True
+    assert gdl.is_tiktok_short_url("https://www.tiktok.com/t/ZT12345/") is True
+    assert gdl.is_tiktok_short_url("https://www.tiktok.com/@user/video/12345") is False
+
+    class _FakeRedirectResp:
+        def __enter__(self) -> _FakeRedirectResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def geturl(self) -> str:
+            return "https://www.tiktok.com/@creator/photo/7412345678901234567"
+
+    gdl._TIKTOK_SHORT_URL_CACHE.clear()
+    monkeypatch.setattr(gdl.urllib.request, "urlopen", lambda *_a, **_kw: _FakeRedirectResp())
+    expanded = gdl.resolve_tiktok_short_url("https://vt.tiktok.com/ZSphototest/")
+    assert expanded == "https://www.tiktok.com/@creator/photo/7412345678901234567"
+    assert gdl.is_gallery_dl_candidate(expanded) is True
+
+    # 2. Mixed carousel slide classification (Video vs Photo vs Audio)
+    assert gdl._classify_gallery_item(
+        "https://video.twimg.com/ext_tw_video/123/vid/720x1280/clip.mp4?tag=12",
+        {"type": "video", "extension": "mp4"},
+    ) == (MediaType.VIDEO, "mp4", "Video")
+    assert gdl._classify_gallery_item(
+        "https://pbs.twimg.com/media/AbCdEf?format=jpg&name=orig",
+        {},
+    ) == (MediaType.IMAGE, "jpg", "Photo")
+    assert gdl._classify_gallery_item(
+        "https://sf16-ies-music.tiktokcdn.com/obj/sound.mp3",
+        {"extension": "mp3"},
+    ) == (MediaType.AUDIO, "mp3", "Audio")
+
+    # 3. Instagram Analyze runs gallery-dl DataJob FIRST (all mixed slides, not just Slide #1!)
+    import gallery_dl.job as gd_job
+
+    ig_called_scraper = {"called": False}
+
+    def _fail_if_scraper_called(*_a: object, **_kw: object) -> tuple[list[str], list[dict[str, object]]]:
+        ig_called_scraper["called"] = True
+        return (["https://scontent.cdninstagram.com/only_slide_1.jpg"], [{"filename": "only1", "extension": "jpg"}])
+
+    class _FakeMixedCarouselDataJob:
+        def __init__(self, url: str, file: object = None, resolve: bool = True) -> None:
+            self.data_urls = [
+                "https://scontent.cdninstagram.com/v/slide1.jpg",
+                "https://scontent.cdninstagram.com/v/slide2.mp4",
+                "https://scontent.cdninstagram.com/v/slide3.webp",
+            ]
+            self.data_meta = [
+                {"filename": "slide1", "extension": "jpg", "type": "image", "username": "demo", "description": "Mixed Post"},
+                {"filename": "slide2", "extension": "mp4", "type": "video", "duration": 18.5, "username": "demo"},
+                {"filename": "slide3", "extension": "webp", "type": "image", "username": "demo"},
+            ]
+
+        def run(self) -> int:
+            return 0
+
+    monkeypatch.setattr(gdl, "_extract_instagram_post", _fail_if_scraper_called)
+    monkeypatch.setattr(gd_job, "DataJob", _FakeMixedCarouselDataJob)
+    meta = gdl.GalleryDlAnalyzer().analyze("https://www.instagram.com/p/MixedCarousel123/")
+    assert ig_called_scraper["called"] is False
+    assert meta.media_type is MediaType.COLLECTION
+    assert len(meta.entries) == 3
+    assert [e.media_type for e in meta.entries] == [MediaType.IMAGE, MediaType.VIDEO, MediaType.IMAGE]
+    assert meta.entries[0].title.startswith("[Photo]")
+    assert meta.entries[1].title.startswith("[Video]")
+    assert meta.entries[1].duration_seconds == 18.5
+
+    # 4. Direct CDN carousel slide download works for BOTH .mp4 video and ?format=jpg photo slides!
+    monkeypatch.undo()  # restore real urllib.request.urlopen for local HTTP test
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
+
+    class _CdnHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(mp4_bytes)))
+            self.end_headers()
+            self.wfile.write(mp4_bytes)
+
+    srv = HTTPServer(("127.0.0.1", 0), _CdnHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        slide_url = f"http://127.0.0.1:{port}/amplify_video/slide_clip.mp4?tag=29"
+        res = gdl.GalleryDlDownloadEngine().download(
+            DownloadRequest(
+                url=slide_url,
+                options=DownloadOptions(output_directory=tmp_path / "out"),
+            )
+        )
+        assert res.status is ResultStatus.COMPLETED
+        assert len(res.output_files) == 1
+        assert res.output_files[0].name == "slide_clip.mp4"
+        assert res.output_files[0].read_bytes() == mp4_bytes
+    finally:
+        srv.shutdown()
+        srv.server_close()

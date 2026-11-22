@@ -48,6 +48,8 @@ from .gallery_dl_backend import (
     GalleryDlAnalyzer,
     has_gallery_dl_extractor,
     is_gallery_dl_candidate,
+    is_tiktok_short_url,
+    resolve_tiktok_short_url,
 )
 from .direct_downloader import DirectFileAnalyzer, is_direct_file_candidate
 from .cloud_resolvers import CloudStorageResolver, is_cloud_file_url
@@ -116,6 +118,34 @@ class YtdlpAnalyzer:
         )
         if is_short_redirect_url(source_url):
             source_url = expand_short_url(source_url)
+        if is_tiktok_short_url(source_url):
+            source_url = resolve_tiktok_short_url(source_url)
+
+        # Mixed-media carousel posts (TikTok /photo/, Instagram /p/) are handled better by
+        # gallery-dl first so all slides (photos + videos + audio) are returned instead of
+        # yt-dlp returning only a single slide or only the background MP3 track.
+        lower_source = source_url.lower()
+        is_carousel_first = (
+            ("tiktok.com" in lower_source and "/photo/" in lower_source)
+            or ("instagram.com" in lower_source and "/p/" in lower_source)
+        )
+        if is_carousel_first and is_gallery_dl_candidate(source_url):
+            try:
+                gdl_meta = GalleryDlAnalyzer(logger=self._logger).analyze(
+                    source_url,
+                    options=options,
+                    cancellation_token=token,
+                    progress_callback=progress_callback,
+                )
+                return gdl_meta
+            except DownloadCancelled:
+                raise
+            except Exception as carousel_exc:
+                self._logger.debug(
+                    "Carousel-first gallery-dl analyze fell back to yt-dlp for %s: %s",
+                    source_url,
+                    carousel_exc,
+                )
 
         if is_torrent_candidate(source_url):
             return TorrentAnalyzer(self._logger).analyze(

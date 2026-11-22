@@ -96,11 +96,163 @@ _IMAGE_PATH_HINTS: tuple[str, ...] = (
     "/pin/",  # Pinterest
 )
 
-# File extensions that are clearly images.
+# File extensions that are clearly images, videos, or audio (used for mixed carousels).
 _IMAGE_EXTENSIONS: frozenset[str] = frozenset({
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".svg",
     ".avif", ".heic", ".heif",
 })
+_VIDEO_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi", ".flv", ".ts",
+})
+_AUDIO_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac",
+})
+_DIRECT_MEDIA_EXTENSIONS: frozenset[str] = _IMAGE_EXTENSIONS | _VIDEO_EXTENSIONS | _AUDIO_EXTENSIONS
+
+_TIKTOK_SHORT_URL_CACHE: dict[str, str] = {}
+_MAX_TIKTOK_CACHE_ENTRIES = 128
+
+
+def is_tiktok_short_url(url: str) -> bool:
+    """Return True if *url* is a TikTok short redirect link (vt.tiktok.com, vm.tiktok.com, /t/)."""
+    try:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if host in ("vt.tiktok.com", "vm.tiktok.com"):
+            return True
+        if (host == "tiktok.com" or host.endswith(".tiktok.com")) and path.startswith("/t/"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_tiktok_short_url(url: str, *, timeout: float = 5.0) -> str:
+    """Expand a TikTok short link so /photo/ carousels vs /video/ posts route to the right engine."""
+    if not url or not is_tiktok_short_url(url):
+        return url
+    key = url.strip()
+    cached = _TIKTOK_SHORT_URL_CACHE.get(key)
+    if cached:
+        return cached
+    try:
+        req = urllib.request.Request(
+            key,
+            method="GET",
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Range": "bytes=0-0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = str(resp.geturl() or "").strip()
+            if final_url and final_url.startswith(("http://", "https://")):
+                if len(_TIKTOK_SHORT_URL_CACHE) >= _MAX_TIKTOK_CACHE_ENTRIES:
+                    _TIKTOK_SHORT_URL_CACHE.pop(next(iter(_TIKTOK_SHORT_URL_CACHE)), None)
+                _TIKTOK_SHORT_URL_CACHE[key] = final_url
+                return final_url
+    except Exception as exc:
+        _log.debug("Could not resolve TikTok short URL %s: %s", url, exc)
+    return url
+
+
+def _classify_gallery_item(
+    item_url: str, meta: dict[str, Any]
+) -> tuple[MediaType, str, str]:
+    """Classify a single gallery/carousel item as VIDEO, AUDIO, or IMAGE with clean extension."""
+    from urllib.parse import parse_qs, urlsplit
+
+    raw_ext = str(meta.get("extension") or "").strip().lower().lstrip(".")
+    raw_type = str(meta.get("type") or "").strip().lower()
+    is_video_flag = bool(meta.get("is_video", False))
+
+    parsed = urlsplit(item_url)
+    path_lower = parsed.path.lower()
+    host_lower = (parsed.hostname or "").lower()
+    qs = parse_qs(parsed.query)
+    query_fmt = (qs.get("format", [""])[0] or "").strip().lower().lstrip(".")
+
+    ext = raw_ext
+    if not ext:
+        for candidate_ext in _DIRECT_MEDIA_EXTENSIONS:
+            if path_lower.endswith(candidate_ext):
+                ext = candidate_ext.lstrip(".")
+                break
+    if not ext and query_fmt and f".{query_fmt}" in _DIRECT_MEDIA_EXTENSIONS:
+        ext = query_fmt
+
+    dot_ext = f".{ext}" if ext else ""
+    if (
+        is_video_flag
+        or raw_type in ("video", "animated_gif", "gif")
+        or dot_ext in _VIDEO_EXTENSIONS
+        or "video.twimg.com" in host_lower
+    ):
+        return MediaType.VIDEO, (ext or "mp4"), "Video"
+    if raw_type == "audio" or dot_ext in _AUDIO_EXTENSIONS:
+        return MediaType.AUDIO, (ext or "mp3"), "Audio"
+    return MediaType.IMAGE, (ext or "jpg"), "Photo"
+
+
+def _is_direct_cdn_media_url(url: str) -> bool:
+    """Return True if *url* looks like a direct image/video/audio CDN asset (e.g. carousel slide)."""
+    from urllib.parse import parse_qs, urlsplit
+
+    parsed = urlsplit(url)
+    path_lower = parsed.path.lower()
+    host_lower = (parsed.hostname or "").lower()
+    if any(path_lower.endswith(ext) for ext in _DIRECT_MEDIA_EXTENSIONS):
+        return True
+    qs = parse_qs(parsed.query)
+    fmt = (qs.get("format", [""])[0] or "").strip().lower().lstrip(".")
+    if fmt and f".{fmt}" in _DIRECT_MEDIA_EXTENSIONS:
+        return True
+    if any(
+        cdn in host_lower
+        for cdn in (
+            "video.twimg.com",
+            "pbs.twimg.com",
+            "cdninstagram.com",
+            "fbcdn.net",
+            "tiktokcdn.com",
+            "tiktokcdn-us.com",
+            "i.redd.it",
+            "v.redd.it",
+            "i.pinimg.com",
+        )
+    ):
+        return True
+    return False
+
+
+def _infer_direct_media_filename(url: str, fallback_ext: str = "jpg") -> str:
+    """Derive a safe filename with media extension from a direct CDN URL."""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    import re
+
+    parsed = urlsplit(url)
+    raw_name = unquote(Path(parsed.path).name or "").strip()
+    raw_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name).strip(" .")
+    qs = parse_qs(parsed.query)
+    query_fmt = (qs.get("format", [""])[0] or "").strip().lower().lstrip(".")
+
+    if raw_name and any(raw_name.lower().endswith(ext) for ext in _DIRECT_MEDIA_EXTENSIONS):
+        return raw_name
+
+    ext = query_fmt if (query_fmt and f".{query_fmt}" in _DIRECT_MEDIA_EXTENSIONS) else ""
+    if not ext:
+        if "video.twimg.com" in (parsed.hostname or "").lower():
+            ext = "mp4"
+        else:
+            ext = fallback_ext.lstrip(".") or "jpg"
+    stem = raw_name or f"media_{uuid4().hex[:8]}"
+    return f"{stem}.{ext}"
 
 
 def is_gallery_dl_candidate(url: str) -> bool:
@@ -619,9 +771,16 @@ class GalleryDlAnalyzer:
             message="Extracting gallery metadata via gallery-dl…",
         ), self._logger)
 
-        gd = _load_gallery_dl()
-        from gallery_dl import extractor as gd_extractor, config as gd_config  # type: ignore[import-untyped]
+        _load_gallery_dl()
+        from gallery_dl import config as gd_config, extractor as gd_extractor  # type: ignore[import-untyped]
         from gallery_dl.job import DataJob  # type: ignore[import-untyped]
+
+        url = resolve_tiktok_short_url(url)
+
+        # Reset gallery-dl config cleanly and silence stdout (safe on Windows GUI where sys.stdout=None)
+        gd_config.clear()
+        gd_config.set(("output",), "mode", "null")
+        gd_config.set(("extractor", "tiktok"), "audio", True)
 
         # Apply cookies if configured in options
         if options and hasattr(options, "cookies"):
@@ -660,22 +819,24 @@ class GalleryDlAnalyzer:
         image_urls: list[str] = []
         image_metas: list[dict[str, Any]] = []
 
-        # For Facebook posts, try our Facebook post extractor
+        # For Facebook posts, try our zero-auth Facebook post extractor first
         if _is_facebook_url(url):
             try:
                 image_urls, image_metas = _extract_facebook_post(url, token)
             except Exception as fb_exc:
                 self._logger.debug("Initial Facebook extraction attempt: %s", fb_exc)
 
-        # For Instagram posts, try our zero-auth extractor first to avoid login redirects
-        elif _is_instagram_url(url):
-            try:
-                image_urls, image_metas = _extract_instagram_post(url, token)
-            except Exception as ig_exc:
-                self._logger.debug("Initial Instagram extraction attempt: %s", ig_exc)
+        # Standard gallery-dl DataJob FIRST for Instagram/X/TikTok/Reddit carousels so ALL
+        # mixed slides (photos + videos) are discovered instead of stopping at Slide #1!
+        if not image_urls and extr is not None:
+            import io
+            import sys
 
-        # Standard gallery-dl DataJob if not already extracted
-        if not image_urls:
+            orig_stdout, orig_stderr = sys.stdout, sys.stderr
+            if sys.stdout is None:
+                sys.stdout = io.StringIO()
+            if sys.stderr is None:
+                sys.stderr = io.StringIO()
             job = DataJob(url, file=None, resolve=True)
             try:
                 job.run()
@@ -693,22 +854,28 @@ class GalleryDlAnalyzer:
                         technical_details=str(exc),
                         retryable=True,
                     ) from exc
+            finally:
+                if orig_stdout is None:
+                    sys.stdout = orig_stdout
+                if orig_stderr is None:
+                    sys.stderr = orig_stderr
 
             token.raise_if_cancelled()
             if not image_urls:
                 image_urls = list(job.data_urls)
                 image_metas = list(job.data_meta)
 
-            if not image_urls and _is_instagram_url(url):
-                try:
-                    image_urls, image_metas = _extract_instagram_post(url, token)
-                except Exception as ig_post_exc:
-                    self._logger.debug("Instagram post fallback after DataJob: %s", ig_post_exc)
+        # Zero-auth Instagram fallback ONLY when gallery-dl DataJob returned no slides
+        if not image_urls and _is_instagram_url(url):
+            try:
+                image_urls, image_metas = _extract_instagram_post(url, token)
+            except Exception as ig_post_exc:
+                self._logger.debug("Instagram post fallback after DataJob: %s", ig_post_exc)
 
         if not image_urls:
             raise DownloaderError(
                 ErrorCategory.EXTRACTOR_ERROR,
-                f"No images found at this URL. The {category} post may require "
+                f"No media found at this URL. The {category} post may require "
                 f"authentication or may not contain downloadable content.",
                 suggestion="Try configuring cookies in Settings for authentication.",
             )
@@ -719,10 +886,10 @@ class GalleryDlAnalyzer:
         description = _extract_field(image_metas, "description", "caption", "content")
         upload_date = _extract_date(image_metas)
 
-        # Build thumbnail info from the first image.
+        # Build thumbnail info from the first items.
         thumbnails: list[ThumbnailInfo] = []
-        for meta in image_metas[:5]:  # Use first 5 images as thumbnails.
-            thumb_url = meta.get("url") or meta.get("_url")
+        for meta in image_metas[:5]:
+            thumb_url = meta.get("display_url") or meta.get("thumbnail") or meta.get("url") or meta.get("_url")
             if thumb_url and isinstance(thumb_url, str):
                 thumbnails.append(ThumbnailInfo(
                     url=thumb_url,
@@ -730,28 +897,41 @@ class GalleryDlAnalyzer:
                     height=_int_or_none(meta.get("height")),
                 ))
 
-        # Build entries for multi-image galleries (carousels).
+        # Build entries for multi-item carousels (accurately labeling Video vs Photo vs Audio!).
         entries: list[MediaEntry] = []
+        video_count = 0
+        image_count = 0
+        audio_count = 0
         for i, (img_url, meta) in enumerate(zip(image_urls, image_metas), start=1):
-            filename = meta.get("filename") or f"image_{i}"
-            extension = meta.get("extension") or "jpg"
-            entry_title = f"{filename}.{extension}"
-            thumb = meta.get("url") or img_url
+            item_type, extension, kind_label = _classify_gallery_item(img_url, meta)
+            if item_type is MediaType.VIDEO:
+                video_count += 1
+            elif item_type is MediaType.AUDIO:
+                audio_count += 1
+            else:
+                image_count += 1
+
+            filename = meta.get("filename") or f"{kind_label.lower()}_{i}"
+            entry_title = f"[{kind_label}] {filename}.{extension}"
+            thumb = meta.get("display_url") or meta.get("thumbnail") or meta.get("url") or img_url
+            raw_dur = meta.get("duration")
+            duration_sec = float(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
 
             entries.append(MediaEntry(
                 media_id=f"{category}_{i}",
                 title=entry_title,
                 url=img_url,
                 index=i,
+                duration_seconds=duration_sec,
                 thumbnail_url=thumb if isinstance(thumb, str) else None,
-                media_type=MediaType.POST,
+                media_type=item_type,
             ))
 
         # Determine overall media type.
         if len(entries) > 1:
             media_type = MediaType.COLLECTION
         elif len(entries) == 1:
-            media_type = MediaType.POST
+            media_type = entries[0].media_type
         else:
             media_type = MediaType.UNKNOWN
 
@@ -759,18 +939,18 @@ class GalleryDlAnalyzer:
         formats: list[FormatInfo] = []
         if len(image_metas) == 1:
             meta0 = image_metas[0]
-            is_vid = meta0.get("is_video", False)
-            ext = meta0.get("extension") or ("mp4" if is_vid else "jpg")
+            item_type0, ext, kind_label0 = _classify_gallery_item(image_urls[0], meta0)
+            is_vid = item_type0 is MediaType.VIDEO
             w = _int_or_none(meta0.get("width"))
             h = _int_or_none(meta0.get("height"))
             formats.append(FormatInfo(
                 format_id="original",
                 extension=ext,
-                description=f"Original {'Video' if is_vid else 'Photo'}" + (f" ({w}x{h})" if w and h else ""),
+                description=f"Original {kind_label0}" + (f" ({w}x{h})" if w and h else ""),
                 width=w,
                 height=h,
-                video_codec="h264" if is_vid else "mjpeg",
-                audio_codec="aac" if is_vid else None,
+                video_codec="h264" if is_vid else ("none" if item_type0 is MediaType.AUDIO else "mjpeg"),
+                audio_codec="aac" if (is_vid or item_type0 is MediaType.AUDIO) else None,
             ))
 
         metadata = MediaMetadata(
@@ -790,11 +970,20 @@ class GalleryDlAnalyzer:
             estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
         )
 
+        summary_parts: list[str] = []
+        if video_count:
+            summary_parts.append(f"{video_count} video(s)")
+        if image_count:
+            summary_parts.append(f"{image_count} photo(s)")
+        if audio_count:
+            summary_parts.append(f"{audio_count} audio")
+        breakdown = f" ({', '.join(summary_parts)})" if summary_parts else ""
+
         _safe_emit(progress_callback, ProgressEvent(
             request_id=request_id,
             stage=DownloadStage.FINALIZING,
             percent=100.0,
-            message=f"Found {len(image_urls)} image(s) via gallery-dl",
+            message=f"Found {len(image_urls)} item(s){breakdown} via gallery-dl",
         ), self._logger)
 
         return metadata
@@ -943,6 +1132,8 @@ class GalleryDlDownloadEngine:
         from gallery_dl import config as gd_config  # type: ignore[import-untyped]
         from gallery_dl.job import DownloadJob  # type: ignore[import-untyped]
 
+        url = resolve_tiktok_short_url(url)
+
         # Configure gallery-dl for this download.
         gd_config.clear()
         gd_config.set(("output",), "mode", "null")  # Never crash on sys.stdout=None in GUI builds.
@@ -950,6 +1141,7 @@ class GalleryDlDownloadEngine:
         gd_config.set(("extractor",), "directory", ())  # Flat directory (no subdirs).
         gd_config.set(("extractor",), "filename", "{filename}.{extension}")
         gd_config.set(("extractor",), "skip", True)  # Skip already-downloaded files.
+        gd_config.set(("extractor", "tiktok"), "audio", True)  # Keep slideshow audio on TikTok carousels.
 
         if cookies is not None:
             _apply_gallery_dl_cookies(cookies)
@@ -957,6 +1149,26 @@ class GalleryDlDownloadEngine:
         # Collect downloaded file paths via a custom hook.
         downloaded: list[Path] = []
         total_found = 0
+
+        # Direct CDN media fast-path (e.g. an individual video/photo/audio slide selected
+        # from an analyzed Instagram/X/TikTok/Reddit carousel where gallery-dl has no page extractor).
+        if _find_extractor(url) is None and _is_direct_cdn_media_url(url):
+            try:
+                fname = _infer_direct_media_filename(url)
+                dest_file = output_dir / fname
+                _safe_emit(progress_callback, ProgressEvent(
+                    request_id=request_id,
+                    stage=DownloadStage.DOWNLOADING,
+                    message=f"Downloading {fname}…",
+                    percent=None,
+                ), self._logger)
+                _download_direct_image(url, dest_file, token)
+                if dest_file.exists():
+                    return [dest_file]
+            except DownloadCancelled:
+                raise
+            except Exception as cdn_err:
+                self._logger.debug("Direct CDN slide download failed for %s: %s", url, cdn_err)
 
         # For Facebook posts, download directly using our Facebook post extractor
         if _is_facebook_url(url):
@@ -1078,17 +1290,15 @@ class GalleryDlDownloadEngine:
                             downloaded.append(dest_file)
                 except Exception as ig_err:
                     self._logger.debug("Instagram direct download fallback failed: %s", ig_err)
-            elif any(ext in url.lower() for ext in _IMAGE_EXTENSIONS):
+            elif _is_direct_cdn_media_url(url):
                 try:
-                    from urllib.parse import urlsplit
-                    p_path = urlsplit(url).path
-                    fname = Path(p_path).name or f"image_{uuid4().hex[:8]}.jpg"
+                    fname = _infer_direct_media_filename(url)
                     dest_file = output_dir / fname
                     _download_direct_image(url, dest_file, token)
                     if dest_file.exists():
                         downloaded.append(dest_file)
                 except Exception as dl_err:
-                    self._logger.debug("Direct image download fallback failed: %s", dl_err)
+                    self._logger.debug("Direct media download fallback failed: %s", dl_err)
 
         if not downloaded:
             error_summary = "; ".join(dict.fromkeys(captured_errors))[:400]
@@ -1215,5 +1425,7 @@ __all__ = [
     "GalleryDlDownloadEngine",
     "has_gallery_dl_extractor",
     "is_gallery_dl_candidate",
+    "is_tiktok_short_url",
+    "resolve_tiktok_short_url",
     "_parse_instagram_profile_url",
 ]

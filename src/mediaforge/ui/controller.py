@@ -52,6 +52,8 @@ from mediaforge.downloader.direct_downloader import (
 from mediaforge.downloader.gallery_dl_backend import (
     GalleryDlDownloadEngine,
     is_gallery_dl_candidate,
+    is_tiktok_short_url,
+    resolve_tiktok_short_url,
     _parse_instagram_profile_url,
 )
 from mediaforge.downloader.torrent_downloader import is_torrent_candidate
@@ -745,8 +747,21 @@ class ApplicationController(QObject):
                 with self._tokens_lock:
                     self._tokens[job.job_id] = token
                 engine = self._select_download_engine(job)
+                active_request = job.request
+                if is_tiktok_short_url(active_request.url):
+                    expanded_tt = resolve_tiktok_short_url(active_request.url)
+                    if expanded_tt != active_request.url:
+                        active_request = DownloadRequest(
+                            url=expanded_tt,
+                            options=active_request.options,
+                            display_title=active_request.display_title,
+                            request_id=active_request.request_id,
+                            created_at=active_request.created_at,
+                        )
+                        if "/photo/" in expanded_tt.lower():
+                            engine = self.gallery_engine
                 result = engine.download(
-                    job.request,
+                    active_request,
                     cancellation_token=token,
                     progress_callback=lambda event, active=job: self._download_progress(active, event),
                 )
@@ -756,7 +771,7 @@ class ApplicationController(QObject):
                     and not token.is_cancelled
                     and not self._stop.is_set()
                     and any(
-                        host in job.request.url.lower()
+                        host in active_request.url.lower()
                         for host in (
                             "x.com/",
                             "twitter.com/",
@@ -770,10 +785,10 @@ class ApplicationController(QObject):
                 ):
                     self.logger.info(
                         "gallery-dl failed for %s; trying yt-dlp fallback",
-                        job.request.url,
+                        active_request.url,
                     )
                     fallback_result = self.engine.download(
-                        job.request,
+                        active_request,
                         cancellation_token=token,
                         progress_callback=lambda event, active=job: self._download_progress(
                             active, event
@@ -1192,11 +1207,33 @@ class ApplicationController(QObject):
                     display_title=item_title,
                 )
                 job = DownloadJob(request)
+                if metadata.extractor.startswith("gallery-dl") and not is_gallery_dl_candidate(entry.url):
+                    # Preserve gallery-dl engine routing for direct CDN carousel slides
+                    # (e.g. pbs.twimg.com/...?format=jpg or scontent...cdninstagram.com/...mp4)
+                    job.attach_metadata(
+                        MediaMetadata(
+                            media_id=entry.media_id or f"slide_{entry.index or 1}",
+                            source_url=entry.url,
+                            title=item_title,
+                            extractor="gallery-dl:carousel_item",
+                            webpage_url=metadata.webpage_url or metadata.source_url,
+                            media_type=entry.media_type,
+                        )
+                    )
                 self.queue.add(job)
             self.window.show_page("queue")
             is_profile = "user" in metadata.extractor
-            is_image = (metadata.extractor == "instagram" or metadata.extractor.startswith("gallery-dl")) and not is_profile
-            count_label = tr("item(s)") if is_profile else (tr("image(s)") if is_image else tr("episode(s)"))
+            entry_types = {e.media_type for e in selected_entries}
+            if is_profile or len(entry_types) > 1:
+                count_label = tr("item(s)")
+            elif entry_types == {MediaType.VIDEO}:
+                count_label = tr("video(s)")
+            elif entry_types == {MediaType.IMAGE}:
+                count_label = tr("image(s)")
+            elif metadata.extractor == "instagram" or metadata.extractor.startswith("gallery-dl"):
+                count_label = tr("item(s)")
+            else:
+                count_label = tr("episode(s)")
             self.window.set_status(f"Added {len(selected_entries)} {count_label} to queue", 5000)
             return
         if isinstance(metadata, MediaMetadata) and _youtube_profile_tabs(metadata):
