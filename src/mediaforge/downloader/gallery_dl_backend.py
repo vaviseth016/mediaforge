@@ -272,7 +272,7 @@ def _apply_gallery_dl_cookies(cookie_config: Any | None) -> None:
         if mode is CookieMode.NETSCAPE_FILE and getattr(cookie_config, "file_path", None):
             p = Path(cookie_config.file_path).resolve(strict=False)
             if p.exists():
-                gd_config.set((), "cookies", str(p))
+                gd_config.set(("extractor",), "cookies", str(p))
         elif mode in (CookieMode.BROWSER, CookieMode.AUTO):
             target_browser = getattr(cookie_config, "browser", None)
             if mode is CookieMode.AUTO and target_browser is None:
@@ -280,8 +280,9 @@ def _apply_gallery_dl_cookies(cookie_config: Any | None) -> None:
             if target_browser is not None:
                 browser_val = getattr(target_browser, "value", str(target_browser))
                 profile = getattr(cookie_config, "browser_profile", None)
-                spec: tuple[str, ...] = (browser_val, profile) if profile else (browser_val,)
-                gd_config.set((), "cookies", spec)
+                # gallery-dl strictly checks `cookies_source.__class__ is list` (NOT tuple!)
+                spec: list[str] = [browser_val, profile] if profile else [browser_val]
+                gd_config.set(("extractor",), "cookies", spec)
     except Exception as exc:
         _log.debug("Failed to set gallery-dl cookies: %s", exc)
 
@@ -944,10 +945,11 @@ class GalleryDlDownloadEngine:
 
         # Configure gallery-dl for this download.
         gd_config.clear()
-        gd_config.set((), "base-directory", str(output_dir))
-        gd_config.set((), "directory", ())  # Flat directory (no subdirs).
-        gd_config.set((), "filename", "{filename}.{extension}")
-        gd_config.set((), "skip", True)  # Skip already-downloaded files.
+        gd_config.set(("output",), "mode", "null")  # Never crash on sys.stdout=None in GUI builds.
+        gd_config.set(("extractor",), "base-directory", str(output_dir))
+        gd_config.set(("extractor",), "directory", ())  # Flat directory (no subdirs).
+        gd_config.set(("extractor",), "filename", "{filename}.{extension}")
+        gd_config.set(("extractor",), "skip", True)  # Skip already-downloaded files.
 
         if cookies is not None:
             _apply_gallery_dl_cookies(cookies)
@@ -1003,8 +1005,38 @@ class GalleryDlDownloadEngine:
                 token.raise_if_cancelled()
                 super(_TrackedDownloadJob, inner_self).handle_directory(kwdict)
 
-        job = _TrackedDownloadJob(url)
-        status = job.run()
+        import io
+        import sys
+
+        captured_errors: list[str] = []
+
+        class _ErrorCaptureHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno >= logging.WARNING:
+                    try:
+                        msg = record.getMessage().strip()
+                        if msg:
+                            captured_errors.append(msg)
+                    except Exception:
+                        pass
+
+        capture_handler = _ErrorCaptureHandler(level=logging.WARNING)
+        root_logger = logging.getLogger()
+        root_logger.addHandler(capture_handler)
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        if sys.stdout is None:
+            sys.stdout = io.StringIO()
+        if sys.stderr is None:
+            sys.stderr = io.StringIO()
+        try:
+            job = _TrackedDownloadJob(url)
+            status = job.run()
+        finally:
+            root_logger.removeHandler(capture_handler)
+            if orig_stdout is None:
+                sys.stdout = orig_stdout
+            if orig_stderr is None:
+                sys.stderr = orig_stderr
 
         # If gallery-dl couldn't download anything, try direct fallback
         if not downloaded:
@@ -1059,9 +1091,45 @@ class GalleryDlDownloadEngine:
                     self._logger.debug("Direct image download fallback failed: %s", dl_err)
 
         if not downloaded:
+            error_summary = "; ".join(dict.fromkeys(captured_errors))[:400]
+            lower_err = error_summary.lower()
+            is_auth_issue = any(
+                tok in lower_err
+                for tok in (
+                    "unavailable",
+                    "login",
+                    "sign in",
+                    "authenticate",
+                    "authentication",
+                    "age-restricted",
+                    "sensitive",
+                    "protected",
+                    "nsfw",
+                    "401",
+                    "403",
+                    "unauthorized",
+                )
+            )
+            if is_auth_issue:
+                is_x = any(h in url.lower() for h in ("x.com/", "twitter.com/"))
+                friendly = (
+                    "This X (Twitter) post requires login or age verification. "
+                    "Please log in to X in your browser and click Download via the MediaForge extension, "
+                    "or import cookies.txt in Settings → Authentication."
+                    if is_x
+                    else "This post requires authentication or is restricted. "
+                    "Please log in via your browser or import cookies.txt in Settings → Authentication."
+                )
+                raise DownloaderError(
+                    ErrorCategory.AUTHENTICATION_REQUIRED,
+                    friendly,
+                    technical_details=error_summary or f"gallery-dl status {status}",
+                    retryable=False,
+                )
             raise DownloaderError(
                 ErrorCategory.EXTRACTOR_ERROR,
                 f"gallery-dl download failed with status {status}",
+                technical_details=error_summary or "",
                 retryable=False,
             )
 

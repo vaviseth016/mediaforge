@@ -750,6 +750,41 @@ class ApplicationController(QObject):
                     cancellation_token=token,
                     progress_callback=lambda event, active=job: self._download_progress(active, event),
                 )
+                if (
+                    engine is self.gallery_engine
+                    and result.status is ResultStatus.FAILED
+                    and not token.is_cancelled
+                    and not self._stop.is_set()
+                    and any(
+                        host in job.request.url.lower()
+                        for host in (
+                            "x.com/",
+                            "twitter.com/",
+                            "instagram.com/",
+                            "reddit.com/",
+                            "facebook.com/",
+                            "fb.watch/",
+                            "bsky.app/",
+                        )
+                    )
+                ):
+                    self.logger.info(
+                        "gallery-dl failed for %s; trying yt-dlp fallback",
+                        job.request.url,
+                    )
+                    fallback_result = self.engine.download(
+                        job.request,
+                        cancellation_token=token,
+                        progress_callback=lambda event, active=job: self._download_progress(
+                            active, event
+                        ),
+                    )
+                    if fallback_result.status is ResultStatus.COMPLETED or (
+                        result.error is None
+                        or result.error.category is not ErrorCategory.AUTHENTICATION_REQUIRED
+                    ):
+                        if fallback_result.status is ResultStatus.COMPLETED:
+                            result = fallback_result
                 with self._tokens_lock:
                     self._tokens.pop(job.job_id, None)
                 self._progress_throttle.discard(job.job_id)
@@ -1521,12 +1556,18 @@ class ApplicationController(QObject):
         )
 
     def _cookie_config(self, url: str | None = None) -> CookieConfig:
-        if self.settings.cookies_file:
-            return CookieConfig.from_file(self.settings.cookies_file)
         session_candidates: list[Path] = []
         if getattr(self, "_session_cookies_file", None):
             session_candidates.append(Path(self._session_cookies_file))
         session_candidates.append(self.paths.authentication_dir / "browser_session_cookies.txt")
+
+        if self.settings.cookies_file:
+            configured_path = Path(self.settings.cookies_file)
+            if url and configured_path.is_file() and not cookie_file_has_domain(configured_path, url):
+                for session_file in session_candidates:
+                    if session_file.is_file() and cookie_file_has_domain(session_file, url):
+                        return CookieConfig.from_file(str(session_file))
+            return CookieConfig.from_file(self.settings.cookies_file)
         for session_file in session_candidates:
             if session_file.is_file():
                 if (

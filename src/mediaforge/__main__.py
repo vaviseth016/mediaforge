@@ -133,6 +133,14 @@ def _install_windows_no_console_subprocess_guard() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # In Windows windowed GUI builds (PyInstaller console=False / pythonw.exe),
+    # sys.stdout and sys.stderr are None, which crashes third-party libraries
+    # like gallery-dl that write directly to sys.stdout.write().
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
+
     if sys.platform == "win32":
         _install_windows_no_console_subprocess_guard()
         try:

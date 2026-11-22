@@ -1151,3 +1151,66 @@ def test_p2_app_updater_uses_shellexecute_on_windows_and_guides_repo_setup(
         assert args[1] == "open"
         assert str(fake_exe.resolve()) == args[2]
         assert "/SILENT" in str(args[3])
+
+
+def test_p2_gallery_dl_cookies_use_extractor_path_and_list_and_survive_none_stdout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    from gallery_dl import config as gd_config
+    from mediaforge.downloader.cookies import BrowserName, CookieConfig
+    from mediaforge.downloader.gallery_dl_backend import (
+        GalleryDlDownloadEngine,
+        _apply_gallery_dl_cookies,
+    )
+    from mediaforge.downloader.models import DownloadOptions, DownloadRequest, ResultStatus
+    from mediaforge.downloader.errors import ErrorCategory
+
+    # 1. Browser cookies must be stored as `list` (not `tuple`) under ("extractor",)
+    gd_config.clear()
+    _apply_gallery_dl_cookies(CookieConfig.from_browser(BrowserName.CHROME, profile="Default"))
+    val = gd_config.get(("extractor",), "cookies")
+    assert type(val) is list
+    assert val == ["chrome", "Default"]
+
+    # 2. Netscape cookie file must be stored under ("extractor",)
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    gd_config.clear()
+    _apply_gallery_dl_cookies(CookieConfig.from_file(cookie_file))
+    assert gd_config.get(("extractor",), "cookies") == str(cookie_file.resolve())
+
+    # 3. _run_gallery_dl sets output.mode='null', survives sys.stdout=None, and classifies 'Unavailable'
+    import gallery_dl.job as gd_job
+    import logging
+
+    class _FakeDownloadJob:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.pathfmt = None
+
+        def run(self) -> int:
+            assert sys.stdout is not None
+            assert gd_config.get(("output",), "mode") == "null"
+            logging.getLogger("twitter").error("'Unavailable'")
+            return 4
+
+    monkeypatch.setattr(gd_job, "DownloadJob", _FakeDownloadJob)
+    orig_out, orig_err = sys.stdout, sys.stderr
+    sys.stdout = None
+    sys.stderr = None
+    try:
+        res = GalleryDlDownloadEngine().download(
+            DownloadRequest(
+                url="https://x.com/user/status/1234567890",
+                options=DownloadOptions(output_directory=tmp_path),
+            )
+        )
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+
+    assert res.status is ResultStatus.FAILED
+    assert res.error is not None
+    assert res.error.category is ErrorCategory.AUTHENTICATION_REQUIRED
+    assert "X (Twitter)" in res.error.message
+    assert "Unavailable" in (res.error.technical_details or "")
