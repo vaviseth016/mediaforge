@@ -8,7 +8,9 @@ import logging.handlers
 import os
 import re
 import shutil
+import sys
 import tempfile
+import threading
 import traceback
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import suppress
@@ -16,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .constants import LOG_FILENAME
+from .constants import ERROR_LOG_FILENAME, LOG_FILENAME
 from .paths import AppPaths
 
 REDACTED = "[REDACTED]"
@@ -134,6 +136,7 @@ class JsonFormatter(logging.Formatter):
         event: dict[str, Any] = {
             "timestamp": timestamp.replace("+00:00", "Z"),
             "level": record.levelname,
+            "pid": record.process,
             "logger": record.name,
             "message": redact_text(record.getMessage()),
         }
@@ -215,6 +218,21 @@ def configure_logging(
     file_handler._mediaforge_managed = True  # type: ignore[attr-defined]
     logger.addHandler(file_handler)
 
+    error_log_path = log_dir / ERROR_LOG_FILENAME
+    error_handler = logging.handlers.RotatingFileHandler(
+        error_log_path,
+        maxBytes=min(max_bytes, 2 * 1024 * 1024),
+        backupCount=min(backup_count, 3),
+        encoding="utf-8",
+        delay=True,
+    )
+    error_handler.setLevel(logging.WARNING)
+    error_handler.setFormatter(JsonFormatter())
+    error_handler.addFilter(redactor)
+    error_handler._mediaforge_managed = True  # type: ignore[attr-defined]
+    error_handler._mediaforge_errors_only = True  # type: ignore[attr-defined]
+    logger.addHandler(error_handler)
+
     if console:
         console_handler = logging.StreamHandler()
         console_handler.setLevel(level)
@@ -226,7 +244,49 @@ def configure_logging(
         logger.addHandler(console_handler)
 
     _restrict_file(log_path)
+    _restrict_file(error_log_path)
     return log_path
+
+
+_EXCEPTION_HOOKS_INSTALLED = False
+
+
+def install_exception_hooks(logger_name: str = "mediaforge.crash") -> None:
+    """Install idempotent sys & threading uncaught exception hooks writing to log."""
+    global _EXCEPTION_HOOKS_INSTALLED
+    if _EXCEPTION_HOOKS_INSTALLED:
+        return
+    _EXCEPTION_HOOKS_INSTALLED = True
+
+    crash_logger = logging.getLogger(logger_name)
+    prev_sys_hook = sys.excepthook
+    prev_threading_hook = getattr(threading, "excepthook", None)
+
+    def _sys_hook(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
+        if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            crash_logger.critical(
+                "Uncaught exception in main/GUI thread",
+                exc_info=(exc_type, exc_value, exc_tb),
+            )
+        if prev_sys_hook is not None:
+            prev_sys_hook(exc_type, exc_value, exc_tb)
+
+    def _thread_hook(args: Any) -> None:
+        exc_type = getattr(args, "exc_type", None)
+        if exc_type is not None and not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            thread_obj = getattr(args, "thread", None)
+            thread_name = getattr(thread_obj, "name", "unknown")
+            crash_logger.critical(
+                "Uncaught exception in worker thread %s",
+                thread_name,
+                exc_info=(exc_type, getattr(args, "exc_value", None), getattr(args, "exc_traceback", None)),
+            )
+        if prev_threading_hook is not None:
+            prev_threading_hook(args)
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
 
 
 def get_logger(name: str | None = None, **context: Any) -> logging.Logger | StructuredLoggerAdapter:
@@ -333,6 +393,7 @@ __all__ = [
     "disk_space_for_logs",
     "export_sanitized_logs",
     "get_logger",
+    "install_exception_hooks",
     "iter_log_files",
     "log_event",
     "redact_sensitive",

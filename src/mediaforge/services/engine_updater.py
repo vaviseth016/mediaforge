@@ -475,6 +475,7 @@ class EngineUpdateService:
                 if new_ver and new_ver != old_ver:
                     updated_list.append(f"{pkg} ({old_ver or 'bundled'} -> {new_ver})")
             except Exception as exc:
+                self._logger.warning("Engine hot-swap failed for %s: %s", pkg, exc, exc_info=True)
                 errors.append(f"{pkg}: {exc}")
 
         final_snapshots: list[EngineVersionInfo] = []

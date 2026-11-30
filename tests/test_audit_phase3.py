@@ -1727,3 +1727,51 @@ def test_p2_urllib3_percent_re_double_wrap_healed_on_reload() -> None:
         assert parsed2.host == "www.instagram.com"
     finally:
         ensure_urllib3_percent_re_safe(unwrap_all=True)
+
+
+def test_p2_logging_separates_errors_log_and_includes_pid(tmp_path: Path) -> None:
+    """Verify mediaforge_errors.log captures WARNING/ERROR only with pid, traceback, and redaction."""
+    import logging
+    from mediaforge.core.constants import ERROR_LOG_FILENAME, LOG_FILENAME
+    from mediaforge.core.logging import configure_logging
+
+    root_logger = logging.getLogger("mediaforge")
+    old_level = root_logger.level
+    configure_logging(tmp_path, level=logging.INFO, console=False)
+    try:
+        test_logger = logging.getLogger("mediaforge.test_logging")
+        test_logger.info("routine info event")
+        test_logger.warning("recoverable warning Authorization: Bearer secret123456")
+        try:
+            raise ValueError("boom failure")
+        except ValueError:
+            test_logger.error("fatal operation failed", exc_info=True)
+
+        for h in list(root_logger.handlers):
+            h.flush()
+
+        main_lines = [
+            json.loads(line)
+            for line in (tmp_path / LOG_FILENAME).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        err_lines = [
+            json.loads(line)
+            for line in (tmp_path / ERROR_LOG_FILENAME).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+        assert len(main_lines) == 3
+        assert all(isinstance(entry.get("pid"), int) and entry["pid"] > 0 for entry in main_lines)
+
+        assert [entry["level"] for entry in err_lines] == ["WARNING", "ERROR"]
+        assert "routine info event" not in (tmp_path / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "secret123456" not in (tmp_path / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "[REDACTED]" in err_lines[0]["message"]
+        assert "ValueError: boom failure" in err_lines[1].get("exception", "")
+    finally:
+        root_logger.setLevel(old_level)
+        for h in list(root_logger.handlers):
+            if getattr(h, "_mediaforge_managed", False):
+                root_logger.removeHandler(h)
+                h.close()

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import logging
 import os
+import platform
 import sys
 from pathlib import Path
 from typing import Any, cast
@@ -15,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from mediaforge import APP_AUTHOR, APP_DISPLAY_NAME, APP_SLUG, __version__
 from mediaforge.core.config import Settings, SettingsStore
-from mediaforge.core.logging import configure_logging
+from mediaforge.core.logging import configure_logging, install_exception_hooks
 from mediaforge.core.paths import AppPaths
 from mediaforge.database.database import Database
 from mediaforge.services.engine_updater import activate_hot_swapped_engines
@@ -29,6 +31,13 @@ from mediaforge.ui.dialogs import FirstRunWizard
 from mediaforge.ui.i18n import set_language, tr
 from mediaforge.ui.main_window import MainWindow
 from mediaforge.ui.theme import apply_theme
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except Exception:
+        return "missing"
 
 
 def _arguments(argv: list[str]) -> argparse.Namespace:
@@ -209,15 +218,27 @@ def main(argv: list[str] | None = None) -> int:
         paths = AppPaths.discover()
         paths.ensure_directories()
         log_file = configure_logging(paths, console=not bool(getattr(sys, "frozen", False)))
+        install_exception_hooks()
         logger = logging.getLogger("mediaforge.bootstrap")
-        logger.info("Starting %s %s", APP_DISPLAY_NAME, __version__)
+        logger.info(
+            "Starting %s %s (pid=%d, python=%s, frozen=%s, yt-dlp=%s, gallery-dl=%s, urllib3=%s)",
+            APP_DISPLAY_NAME,
+            __version__,
+            os.getpid(),
+            platform.python_version(),
+            bool(getattr(sys, "frozen", False)),
+            _pkg_version("yt-dlp"),
+            _pkg_version("gallery-dl"),
+            _pkg_version("urllib3"),
+        )
         store = SettingsStore(paths.settings_file)
         settings = _load_settings(store, paths)
         if settings.debug_logging:
             root_mf_logger = logging.getLogger("mediaforge")
             root_mf_logger.setLevel(logging.DEBUG)
             for handler in root_mf_logger.handlers:
-                handler.setLevel(logging.DEBUG)
+                if not getattr(handler, "_mediaforge_errors_only", False):
+                    handler.setLevel(logging.DEBUG)
         set_language(settings.language)
         apply_theme(app, settings.theme)
         if not settings.first_run_complete and not arguments.no_first_run:

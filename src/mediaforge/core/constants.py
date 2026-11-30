@@ -8,6 +8,7 @@ SETTINGS_SCHEMA_VERSION = 1
 DATABASE_FILENAME = "mediaforge.sqlite3"
 SETTINGS_FILENAME = "settings.json"
 LOG_FILENAME = "mediaforge.log"
+ERROR_LOG_FILENAME = "mediaforge_errors.log"
 PORTABLE_MARKER_FILENAME = "portable.mode"
 PORTABLE_DATA_DIRECTORY = "MediaForgeData"
 DEFAULT_GITHUB_RELEASE_REPO = "vaviseth016/mediaforge"
@@ -31,6 +32,7 @@ __all__ = [
     "APP_SLUG",
     "DATABASE_FILENAME",
     "DEFAULT_GITHUB_RELEASE_REPO",
+    "ERROR_LOG_FILENAME",
     "LOG_FILENAME",
     "PORTABLE_DATA_DIRECTORY",
     "PORTABLE_MARKER_FILENAME",

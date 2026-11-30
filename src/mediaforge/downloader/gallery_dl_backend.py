@@ -883,7 +883,12 @@ def _extract_instagram_profile(
     except DownloadCancelled:
         raise
     except Exception as exc:
-        _log.warning("Instagram profile %s extraction stopped: %s", normalized_tab, exc)
+        _log.warning(
+            "Instagram profile %s extraction stopped: %s",
+            normalized_tab,
+            exc,
+            exc_info=True,
+        )
         if not entries:
             is_login_redirect = "redirect to login" in str(exc).lower() or "login page" in str(exc).lower()
             msg = (
