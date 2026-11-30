@@ -238,7 +238,8 @@ class AboutPage(QWidget):
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         container = QWidget(scroll)
-        container.setStyleSheet("background: transparent;")
+        container.setObjectName("AboutScrollContainer")
+        container.setStyleSheet("#AboutScrollContainer { background: transparent; }")
         root = QVBoxLayout(container)
         root.setContentsMargins(30, 24, 30, 24)
         root.setSpacing(14)

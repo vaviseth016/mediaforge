@@ -1456,7 +1456,7 @@ def test_p2_hot_swap_reload_keeps_retired_globals_and_repatches_aria2(
 
 def test_p2_about_page_fluent_pro_developer_and_clean_components(tmp_path: Path) -> None:
     """Verify Fluent Pro AboutPage displays BongSeth branding and clean component badges."""
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QWidget
     import mediaforge
     from mediaforge.ui.pages.explore import AboutPage, _format_component_version
 
@@ -1479,6 +1479,9 @@ def test_p2_about_page_fluent_pro_developer_and_clean_components(tmp_path: Path)
         assert "BongSeth" in page.developer_value_label.text()
         assert "Developed in Cambodia" in page.origin_value_label.text()
         assert page.check_app_update_btn.property("role") == "primary"
+        scroll_container = page.findChild(QWidget, "AboutScrollContainer")
+        assert scroll_container is not None
+        assert scroll_container.styleSheet().startswith("#AboutScrollContainer")
 
         page.set_tools(
             {
