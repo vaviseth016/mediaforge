@@ -964,6 +964,574 @@ def _extract_instagram_profile(
 
 
 # ---------------------------------------------------------------------------
+# Facebook Profile Tabs (Photos, Albums, Reels, Videos)
+# ---------------------------------------------------------------------------
+
+_FACEBOOK_PROFILE_RESERVED: frozenset[str] = frozenset(
+    {
+        "watch",
+        "reel",
+        "reels",
+        "videos",
+        "video",
+        "posts",
+        "photo",
+        "photos",
+        "share",
+        "groups",
+        "events",
+        "marketplace",
+        "gaming",
+        "stories",
+        "media",
+        "sharer",
+        "sharer.php",
+        "login",
+        "help",
+        "pages",
+        "plugins",
+        "dialog",
+        "hashtag",
+        "search",
+        "settings",
+        "messages",
+        "notifications",
+        "bookmarks",
+        "friends",
+        "saved",
+        "memories",
+        "live",
+        "ads",
+    }
+)
+_FACEBOOK_PROFILE_TABS: frozenset[str] = frozenset({"photos", "photos_albums", "reels", "videos"})
+
+
+def _parse_facebook_profile_tab(url: str) -> tuple[str | None, str | None, bool]:
+    """Return ``(identifier, tab, is_numeric_id)`` if *url* is a Facebook profile root or tab."""
+    from urllib.parse import parse_qs, urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None, None, False
+    host = (parts.hostname or "").lower()
+    if not (host == "facebook.com" or host.endswith(".facebook.com")):
+        return None, None, False
+
+    segments = [s for s in parts.path.strip("/").split("/") if s]
+    if not segments:
+        return None, None, False
+
+    first = segments[0].lower()
+    if first == "profile.php":
+        qs = parse_qs(parts.query)
+        uid = (qs.get("id") or [""])[0].strip()
+        if not uid.isdigit():
+            return None, None, False
+        sk = (qs.get("sk") or [""])[0].strip().lower()
+        if not sk:
+            return uid, None, True
+        sk_map = {
+            "photos": "photos",
+            "photos_by": "photos",
+            "photos_all": "photos",
+            "photos_albums": "photos_albums",
+            "reels_tab": "reels",
+            "reels": "reels",
+            "videos": "videos",
+        }
+        mapped = sk_map.get(sk)
+        if mapped:
+            return uid, mapped, True
+        return None, None, False
+
+    if first in _FACEBOOK_PROFILE_RESERVED:
+        return None, None, False
+    if len(segments) == 1:
+        return segments[0], None, False
+    if len(segments) == 2 and segments[1].lower() in _FACEBOOK_PROFILE_TABS:
+        return segments[0], segments[1].lower(), False
+    return None, None, False
+
+
+def _parse_facebook_profile_url(url: str) -> tuple[bool, str | None]:
+    """Check if URL points to a Facebook user profile or profile tab."""
+    identifier, _tab, _is_num = _parse_facebook_profile_tab(url)
+    return (identifier is not None), identifier
+
+
+def _facebook_tab_url(identifier: str, tab: str, *, is_numeric_id: bool) -> str:
+    if is_numeric_id:
+        base = f"https://www.facebook.com/profile.php?id={identifier}"
+        sk = "reels_tab" if tab == "reels" else tab
+        return f"{base}&sk={sk}"
+    return f"https://www.facebook.com/{identifier}/{tab}"
+
+
+def _build_facebook_profile_tabs(
+    url: str, identifier: str, *, is_numeric_id: bool = False
+) -> MediaMetadata:
+    """Return selectable Facebook profile tabs (Photos, Photo Albums, Reels, Videos)."""
+    base = (
+        f"https://www.facebook.com/profile.php?id={identifier}"
+        if is_numeric_id
+        else f"https://www.facebook.com/{identifier}"
+    )
+    entries = (
+        MediaEntry(
+            media_id=f"fb_{identifier}_photos",
+            title="Photos",
+            url=_facebook_tab_url(identifier, "photos", is_numeric_id=is_numeric_id),
+            index=1,
+            uploader=identifier,
+            media_type=MediaType.COLLECTION,
+        ),
+        MediaEntry(
+            media_id=f"fb_{identifier}_albums",
+            title="Photo Albums",
+            url=_facebook_tab_url(identifier, "photos_albums", is_numeric_id=is_numeric_id),
+            index=2,
+            uploader=identifier,
+            media_type=MediaType.COLLECTION,
+        ),
+        MediaEntry(
+            media_id=f"fb_{identifier}_reels",
+            title="Reels (Short Videos)",
+            url=_facebook_tab_url(identifier, "reels", is_numeric_id=is_numeric_id),
+            index=3,
+            uploader=identifier,
+            media_type=MediaType.COLLECTION,
+        ),
+        MediaEntry(
+            media_id=f"fb_{identifier}_videos",
+            title="Videos",
+            url=_facebook_tab_url(identifier, "videos", is_numeric_id=is_numeric_id),
+            index=4,
+            uploader=identifier,
+            media_type=MediaType.COLLECTION,
+        ),
+    )
+    return MediaMetadata(
+        media_id=f"facebook_profile_{identifier}",
+        source_url=url,
+        title=f"{identifier} — Facebook Profile",
+        extractor="gallery-dl:facebook:profile_tabs",
+        media_type=MediaType.PROFILE,
+        webpage_url=base,
+        uploader=identifier,
+        uploader_id=identifier,
+        entries=entries,
+        playlist_count=len(entries),
+        estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+    )
+
+
+def _extract_facebook_profile_gallery(
+    url: str,
+    identifier: str,
+    *,
+    tab: str = "photos",
+    is_numeric_id: bool = False,
+    token: CancellationToken | None = None,
+    cookies: Any | None = None,
+    progress_callback: ProgressCallback | None = None,
+    request_id: UUID | None = None,
+    max_entries: int = 15,
+) -> MediaMetadata:
+    """Extract Photos or Photo Albums from a Facebook profile via gallery-dl."""
+    if token:
+        token.raise_if_cancelled()
+
+    import io
+    import sys
+    from gallery_dl import extractor as gd_extractor
+    from gallery_dl.job import Message
+
+    if cookies is not None:
+        _apply_gallery_dl_cookies(cookies)
+
+    normalized_tab = "photos_albums" if tab == "photos_albums" else "photos"
+    feed_url = _facebook_tab_url(identifier, normalized_tab, is_numeric_id=is_numeric_id)
+    extr = gd_extractor.find(feed_url)
+    if extr is None and not is_numeric_id:
+        extr = gd_extractor.find(f"https://www.facebook.com/{identifier}/{normalized_tab}")
+    if extr is None:
+        raise DownloaderError(
+            ErrorCategory.INVALID_URL,
+            f"Cannot find extractor for Facebook {normalized_tab}: {url}",
+        )
+
+    if getattr(extr, "log", None) is not None and not hasattr(extr.log, "traceback"):
+        extr.log = _GalleryDlLoggerCompat(extr.log)
+
+    extr.initialize()
+
+    seen_ids: set[str] = set()
+    entries: list[MediaEntry] = []
+    thumbnails: list[ThumbnailInfo] = []
+    uploader_name = identifier
+
+    _safe_emit(
+        progress_callback,
+        ProgressEvent(
+            request_id=request_id or uuid4(),
+            stage=DownloadStage.ANALYZING,
+            message=f"Fetching {normalized_tab.replace('_', ' ')} from {identifier}…",
+            percent=20.0,
+        ),
+        _log,
+    )
+
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    if sys.stdout is None:
+        sys.stdout = io.StringIO()
+    if sys.stderr is None:
+        sys.stderr = io.StringIO()
+    try:
+        for msg, item_u, data in extr.items():
+            if token:
+                token.raise_if_cancelled()
+            if msg not in (Message.Url, Message.Queue) or not isinstance(data, dict):
+                continue
+            item_url = str(item_u or data.get("url") or "").strip()
+            if not item_url:
+                continue
+            item_id = str(data.get("id") or data.get("photo_id") or data.get("set_id") or item_url)
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+
+            raw_user = str(data.get("username") or "").strip()
+            if raw_user:
+                uploader_name = raw_user
+
+            idx = len(entries) + 1
+            if msg == Message.Queue and normalized_tab == "photos_albums":
+                raw_title = str(data.get("title") or f"Album {idx}").strip()
+                title = f"[Album] {raw_title}"
+                entry_type = MediaType.COLLECTION
+                thumb_url = str(data.get("thumbnail") or "").strip() or None
+            else:
+                caption = str(data.get("caption") or "").strip()
+                first_line = caption.split("\n")[0].strip() if caption else ""
+                if len(first_line) > 80:
+                    first_line = first_line[:77] + "…"
+                title = f"[Photo] {first_line}" if first_line else f"[Photo] {uploader_name} #{idx}"
+                entry_type = MediaType.IMAGE
+                thumb_url = item_url
+
+            if thumb_url and len(thumbnails) < 5:
+                thumbnails.append(ThumbnailInfo(url=thumb_url))
+
+            entries.append(
+                MediaEntry(
+                    media_id=item_id,
+                    title=title,
+                    url=item_url,
+                    index=idx,
+                    thumbnail_url=thumb_url,
+                    uploader=uploader_name,
+                    upload_date=_extract_date([data]),
+                    media_type=entry_type,
+                )
+            )
+            if progress_callback and (idx == 1 or idx % 2 == 0):
+                _safe_emit(
+                    progress_callback,
+                    ProgressEvent(
+                        request_id=request_id or uuid4(),
+                        stage=DownloadStage.ANALYZING,
+                        message=f"Discovered {idx} Facebook item(s) from {identifier}…",
+                        percent=min(90.0, 20.0 + float(idx * 4)),
+                    ),
+                    _log,
+                )
+            if len(entries) >= max_entries:
+                break
+    except DownloadCancelled:
+        raise
+    except Exception as exc:
+        _log.warning(
+            "Facebook profile %s extraction stopped: %s",
+            normalized_tab,
+            exc,
+            exc_info=True,
+        )
+        if not entries:
+            raise DownloaderError(
+                ErrorCategory.EXTRACTOR_ERROR,
+                f"Failed to fetch {normalized_tab} from Facebook profile {identifier}: {exc}",
+                technical_details=str(exc),
+                suggestion="Import your Facebook browser cookies in Settings → Network if the profile is private or rate-limited.",
+                retryable=True,
+            ) from exc
+    finally:
+        if orig_stdout is None:
+            sys.stdout = orig_stdout
+        if orig_stderr is None:
+            sys.stderr = orig_stderr
+
+    if not entries:
+        raise DownloaderError(
+            ErrorCategory.CONTENT_UNAVAILABLE,
+            f"No {normalized_tab.replace('_', ' ')} found on Facebook profile {identifier}.",
+            suggestion="This tab may be empty, private, or require Facebook login cookies in Settings → Network.",
+        )
+
+    return MediaMetadata(
+        media_id=f"facebook_{normalized_tab}_{identifier}",
+        source_url=url,
+        title=f"{uploader_name} — {normalized_tab.replace('_', ' ').title()}",
+        extractor=f"gallery-dl:facebook:{normalized_tab}",
+        media_type=MediaType.COLLECTION,
+        webpage_url=feed_url,
+        uploader=uploader_name,
+        uploader_id=identifier,
+        thumbnails=tuple(thumbnails),
+        entries=tuple(entries),
+        playlist_count=len(entries),
+        estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+    )
+
+
+def _load_netscape_cookies_for_playwright(
+    cookies: CookieConfig | None, domain_filter: str
+) -> list[dict[str, Any]]:
+    """Parse matching domain cookies from a Netscape cookies.txt file for Playwright."""
+    if cookies is None or cookies.mode is not CookieMode.NETSCAPE_FILE or not cookies.file_path:
+        return []
+    cookie_path = Path(cookies.file_path)
+    if not cookie_path.is_file():
+        return []
+    results: list[dict[str, Any]] = []
+    target = domain_filter.lower()
+    try:
+        for line in cookie_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            domain = parts[0].strip()
+            if target not in domain.lower():
+                continue
+            name = parts[5].strip()
+            value = parts[6]
+            if not name:
+                continue
+            results.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "domain": domain,
+                    "path": parts[2].strip() or "/",
+                    "secure": parts[3].strip().upper() == "TRUE",
+                }
+            )
+    except OSError:
+        return []
+    return results
+
+
+def _parse_clock_duration(text: str) -> int | None:
+    """Parse duration strings like ``1:00``, ``5:23``, or ``1:02:05`` into seconds."""
+    cleaned = text.strip()
+    if not cleaned or ":" not in cleaned:
+        return None
+    parts = cleaned.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    nums = [int(p) for p in parts]
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    return nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def _extract_facebook_profile_videos(
+    url: str,
+    identifier: str,
+    *,
+    tab: str = "videos",
+    is_numeric_id: bool = False,
+    token: CancellationToken | None = None,
+    cookies: CookieConfig | None = None,
+    progress_callback: ProgressCallback | None = None,
+    request_id: UUID | None = None,
+    max_entries: int = 50,
+) -> MediaMetadata:
+    """Collect Reels or Videos from a Facebook profile using Playwright + cookies."""
+    import re
+    from playwright.sync_api import sync_playwright
+    from .site_headers import CHROME_USER_AGENT
+
+    if token:
+        token.raise_if_cancelled()
+
+    normalized_tab = "reels" if tab == "reels" else "videos"
+    feed_url = _facebook_tab_url(identifier, normalized_tab, is_numeric_id=is_numeric_id)
+    pw_cookies = _load_netscape_cookies_for_playwright(cookies, "facebook.com")
+
+    _safe_emit(
+        progress_callback,
+        ProgressEvent(
+            request_id=request_id or uuid4(),
+            stage=DownloadStage.ANALYZING,
+            message=f"Loading Facebook {normalized_tab} via Playwright…",
+            percent=25.0,
+        ),
+        _log,
+    )
+
+    raw_links: list[dict[str, str]] = []
+    page_title = ""
+    with sync_playwright() as pw:
+        browser = None
+        for channel in ("chrome", "msedge", None):
+            try:
+                browser = (
+                    pw.chromium.launch(headless=True, channel=channel)
+                    if channel
+                    else pw.chromium.launch(headless=True)
+                )
+                break
+            except Exception:
+                continue
+        if browser is None:
+            raise DownloaderError(
+                ErrorCategory.DEPENDENCY_MISSING,
+                "No Chromium/Chrome/Edge browser available to load Facebook videos.",
+            )
+        try:
+            context = browser.new_context(user_agent=CHROME_USER_AGENT)
+            if pw_cookies:
+                context.add_cookies(pw_cookies)
+            page = context.new_page()
+            page.goto(feed_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(2500)
+            for _ in range(2):
+                if token:
+                    token.raise_if_cancelled()
+                page.evaluate("window.scrollBy(0, 1400)")
+                page.wait_for_timeout(1200)
+            page_title = str(page.title() or "").strip()
+            raw_links = page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+                    href: a.href || '',
+                    aria: a.getAttribute('aria-label') || '',
+                    text: (a.innerText || '').trim().slice(0, 140),
+                    img: (a.querySelector('img') && a.querySelector('img').src) || ''
+                })).filter(x => /\\/reel\\/\\d+|\\/videos\\/\\d+|\\/watch\\/\\?v=\\d+/.test(x.href))"""
+            )
+        finally:
+            browser.close()
+
+    if token:
+        token.raise_if_cancelled()
+
+    vid_re = re.compile(r"(?:/reel/|/videos/|/watch/\?v=)(\d+)")
+    junk_text_re = re.compile(r"^(?:\d+(?:\.\d+)?[KMB]?|\d+:\d+(?::\d+)?|reel tile preview)$", re.I)
+
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in raw_links:
+        href = str(item.get("href") or "")
+        match = vid_re.search(href)
+        if not match:
+            continue
+        vid = match.group(1)
+        is_reel = "/reel/" in href or normalized_tab == "reels"
+        if vid not in by_id:
+            if len(order) >= max_entries:
+                continue
+            order.append(vid)
+            canonical_url = (
+                f"https://www.facebook.com/reel/{vid}/"
+                if "/reel/" in href
+                else (
+                    f"https://www.facebook.com/watch/?v={vid}"
+                    if is_numeric_id
+                    else f"https://www.facebook.com/{identifier}/videos/{vid}/"
+                )
+            )
+            by_id[vid] = {
+                "url": canonical_url,
+                "is_reel": is_reel,
+                "title": "",
+                "duration": None,
+                "thumb": None,
+            }
+
+        rec = by_id[vid]
+        if "/reel/" in href and normalized_tab == "reels":
+            rec["is_reel"] = True
+            rec["url"] = f"https://www.facebook.com/reel/{vid}/"
+
+        txt = " ".join(str(item.get("text") or "").splitlines()).strip()
+        if txt:
+            parsed_dur = _parse_clock_duration(txt)
+            if parsed_dur is not None and rec["duration"] is None:
+                rec["duration"] = parsed_dur
+            elif not junk_text_re.match(txt) and len(txt) > len(rec["title"]):
+                rec["title"] = txt
+
+        aria = str(item.get("aria") or "").strip()
+        if aria and not junk_text_re.match(aria) and len(aria) > len(rec["title"]):
+            rec["title"] = aria
+
+        img_src = str(item.get("img") or "").strip()
+        if img_src and not rec["thumb"]:
+            rec["thumb"] = img_src
+
+    entries: list[MediaEntry] = []
+    thumbnails: list[ThumbnailInfo] = []
+    for idx, vid in enumerate(order, start=1):
+        rec = by_id[vid]
+        prefix = "[Reel]" if rec["is_reel"] else "[Video]"
+        raw_title = rec["title"] or f"{'Reel' if rec['is_reel'] else 'Video'} {vid}"
+        if len(raw_title) > 85:
+            raw_title = raw_title[:82] + "…"
+        thumb_url = rec["thumb"]
+        if thumb_url and len(thumbnails) < 5:
+            thumbnails.append(ThumbnailInfo(url=thumb_url))
+        entries.append(
+            MediaEntry(
+                media_id=vid,
+                title=f"{prefix} {raw_title}",
+                url=rec["url"],
+                index=idx,
+                duration_seconds=rec["duration"],
+                thumbnail_url=thumb_url,
+                uploader=identifier,
+                media_type=MediaType.VIDEO,
+            )
+        )
+
+    if not entries:
+        raise DownloaderError(
+            ErrorCategory.CONTENT_UNAVAILABLE,
+            f"No {normalized_tab} found on Facebook profile {identifier}.",
+            suggestion="This tab may be empty, private, or require Facebook login cookies in Settings → Network.",
+        )
+
+    clean_owner = re.sub(r"\s*\|\s*Facebook.*$", "", page_title, flags=re.I).strip() or identifier
+    return MediaMetadata(
+        media_id=f"facebook_{normalized_tab}_{identifier}",
+        source_url=url,
+        title=f"{clean_owner} — {normalized_tab.title()}",
+        extractor=f"gallery-dl:facebook:{normalized_tab}",
+        media_type=MediaType.COLLECTION,
+        webpage_url=feed_url,
+        uploader=clean_owner,
+        uploader_id=identifier,
+        thumbnails=tuple(thumbnails),
+        entries=tuple(entries),
+        playlist_count=len(entries),
+        estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Metadata extraction (analysis without download)
 # ---------------------------------------------------------------------------
 
@@ -1025,6 +1593,33 @@ class GalleryDlAnalyzer:
                 url=url,
                 username=ig_user,
                 tab=ig_tab,
+                token=token,
+                cookies=getattr(options, "cookies", None) if options else None,
+                progress_callback=progress_callback,
+                request_id=request_id,
+            )
+
+        # Check if URL points to a Facebook profile root (returns 4 tabs) or specific tab
+        fb_id, fb_tab, fb_is_num = _parse_facebook_profile_tab(url)
+        if fb_id and fb_tab is None:
+            return _build_facebook_profile_tabs(url, fb_id, is_numeric_id=fb_is_num)
+        if fb_id and fb_tab in ("photos", "photos_albums"):
+            return _extract_facebook_profile_gallery(
+                url=url,
+                identifier=fb_id,
+                tab=fb_tab,
+                is_numeric_id=fb_is_num,
+                token=token,
+                cookies=getattr(options, "cookies", None) if options else None,
+                progress_callback=progress_callback,
+                request_id=request_id,
+            )
+        if fb_id and fb_tab in ("reels", "videos"):
+            return _extract_facebook_profile_videos(
+                url=url,
+                identifier=fb_id,
+                tab=fb_tab,
+                is_numeric_id=fb_is_num,
                 token=token,
                 cookies=getattr(options, "cookies", None) if options else None,
                 progress_callback=progress_callback,
@@ -1812,6 +2407,8 @@ __all__ = [
     "is_tiktok_short_url",
     "resolve_tiktok_short_url",
     "_is_direct_cdn_media_url",
+    "_parse_facebook_profile_tab",
+    "_parse_facebook_profile_url",
     "_parse_instagram_profile_tab",
     "_parse_instagram_profile_url",
 ]

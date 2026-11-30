@@ -1775,3 +1775,89 @@ def test_p2_logging_separates_errors_log_and_includes_pid(tmp_path: Path) -> Non
             if getattr(h, "_mediaforge_managed", False):
                 root_logger.removeHandler(h)
                 h.close()
+
+
+def test_p2_facebook_profile_tabs_and_routing() -> None:
+    """Verify Facebook profile root/tab parsing, 4-tab builder, duration parser, and controller merge."""
+    from mediaforge.downloader import gallery_dl_backend as gdl
+    from mediaforge.downloader.analyzer import YtdlpAnalyzer
+    from mediaforge.downloader.models import MediaEntry, MediaMetadata, MediaType
+    from mediaforge.ui import controller as ctrl
+    from mediaforge.ui.pages.collection import _is_image_entry, _is_profile_tab_entry
+
+    # 1. URL parsing across username profiles, numeric profiles, and direct media URLs
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025") == ("vibol.sreynith.2025", None, False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/photos") == ("vibol.sreynith.2025", "photos", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/photos_albums") == ("vibol.sreynith.2025", "photos_albums", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/reels") == ("vibol.sreynith.2025", "reels", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/videos") == ("vibol.sreynith.2025", "videos", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/profile.php?id=100073742752702") == ("100073742752702", None, True)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/profile.php?id=100073742752702&sk=videos") == ("100073742752702", "videos", True)
+    # Direct post/reel/video URLs must NOT be classified as profile tabs
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/reel/1059725670061407/") == (None, None, False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/watch/?v=123456") == (None, None, False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/videos/595634582945706/") == (None, None, False)
+
+    # 2. YtdlpAnalyzer routes bare Facebook profile directly without calling yt-dlp
+    def _fail_ydl(_opts: object) -> object:
+        raise AssertionError("yt-dlp must not be called for Facebook profile roots")
+
+    root_meta = YtdlpAnalyzer(ydl_factory=_fail_ydl).analyze("https://www.facebook.com/vibol.sreynith.2025")
+    assert root_meta.media_type is MediaType.PROFILE
+    assert root_meta.extractor == "gallery-dl:facebook:profile_tabs"
+    assert [e.url for e in root_meta.entries] == [
+        "https://www.facebook.com/vibol.sreynith.2025/photos",
+        "https://www.facebook.com/vibol.sreynith.2025/photos_albums",
+        "https://www.facebook.com/vibol.sreynith.2025/reels",
+        "https://www.facebook.com/vibol.sreynith.2025/videos",
+    ]
+    assert len(ctrl._profile_tabs(root_meta)) == 4
+    for tab_entry in root_meta.entries:
+        assert _is_profile_tab_entry(tab_entry) is True
+        assert _is_image_entry(tab_entry) is False
+
+    # 3. Clock duration parsing & _combine_profile_tabs produces downloadable COLLECTION
+    assert gdl._parse_clock_duration("1:00") == 60
+    assert gdl._parse_clock_duration("5:23") == 323
+    assert gdl._parse_clock_duration("1:02:05") == 3725
+
+    fake_vid_tab = MediaMetadata(
+        media_id="facebook_videos_vibol",
+        source_url="https://www.facebook.com/vibol.sreynith.2025/videos",
+        title="Vibol — Videos",
+        extractor="gallery-dl:facebook:videos",
+        media_type=MediaType.COLLECTION,
+        webpage_url="https://www.facebook.com/vibol.sreynith.2025/videos",
+        entries=(
+            MediaEntry(
+                media_id="595634582945706",
+                title="[Video] Match Highlight",
+                url="https://www.facebook.com/vibol.sreynith.2025/videos/595634582945706/",
+                index=1,
+                duration_seconds=323,
+                media_type=MediaType.VIDEO,
+            ),
+        ),
+    )
+    combined, _ = ctrl._combine_profile_tabs(root_meta, (fake_vid_tab,))
+    assert combined.extractor == "gallery-dl:facebook:user"
+    assert combined.media_type is MediaType.COLLECTION
+    assert ctrl._profile_tabs(combined) == ()
+
+
+def test_p2_facebook_netscape_cookie_loader_for_playwright(tmp_path: Path) -> None:
+    """Verify _load_netscape_cookies_for_playwright uses CookieMode.NETSCAPE_FILE."""
+    from mediaforge.downloader.cookies import CookieConfig
+    from mediaforge.downloader.gallery_dl_backend import _load_netscape_cookies_for_playwright
+
+    cf = tmp_path / "cookies.txt"
+    cf.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".facebook.com\tTRUE\t/\tTRUE\t0\tc_user\t12345\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n",
+        encoding="utf-8",
+    )
+    loaded = _load_netscape_cookies_for_playwright(CookieConfig.from_file(str(cf)), "facebook.com")
+    assert loaded == [
+        {"name": "c_user", "value": "12345", "domain": ".facebook.com", "path": "/", "secure": True}
+    ]

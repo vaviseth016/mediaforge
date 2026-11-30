@@ -65,7 +65,22 @@ def _is_profile_tab_entry(entry: object) -> bool:
     url = str(_value(entry, "url", "")).lower().rstrip("/")
     if any(
         url.endswith(suffix)
-        for suffix in ("/posts", "/reels", "/highlights", "/tagged", "/videos", "/shorts", "/streams")
+        for suffix in (
+            "/posts",
+            "/reels",
+            "/highlights",
+            "/tagged",
+            "/photos",
+            "/photos_albums",
+            "/videos",
+            "/shorts",
+            "/streams",
+        )
+    ):
+        return True
+    if any(
+        sk in url
+        for sk in ("sk=photos", "sk=photos_albums", "sk=reels_tab", "sk=reels", "sk=videos")
     ):
         return True
     if "instagram.com/stories/" in url:

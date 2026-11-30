@@ -55,6 +55,7 @@ from mediaforge.downloader.gallery_dl_backend import (
     is_tiktok_short_url,
     resolve_tiktok_short_url,
     _is_direct_cdn_media_url,
+    _parse_facebook_profile_url,
     _parse_instagram_profile_url,
 )
 from mediaforge.downloader.torrent_downloader import is_torrent_candidate
@@ -1162,6 +1163,11 @@ class ApplicationController(QObject):
                 self._analyze_url(urls[0])
                 self.window.set_status("Analyzing Instagram profile…")
                 return
+            is_fb_profile, _ = _parse_facebook_profile_url(urls[0])
+            if is_fb_profile:
+                self._analyze_url(urls[0])
+                self.window.set_status("Analyzing Facebook profile…")
+                return
         self._queue_urls(urls)
 
     @Slot()
@@ -1287,7 +1293,11 @@ class ApplicationController(QObject):
             self._profile_tabs_by_url.clear()
             self._profile_entry_sources.clear()
             self.window.show_page("queue")
-            is_profile = "user" in metadata.extractor or "instagram" in metadata.extractor
+            is_profile = (
+                "user" in metadata.extractor
+                or "instagram" in metadata.extractor
+                or "facebook" in metadata.extractor
+            )
             entry_types = {e.media_type for e in selected_entries}
             if is_profile or len(entry_types) > 1:
                 count_label = tr("item(s)")
@@ -2917,9 +2927,20 @@ def _instagram_profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:
     return tuple(entry for entry in metadata.entries if entry.url)
 
 
+def _facebook_profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:
+    """Return selectable tabs when a Facebook profile root is analyzed."""
+    if metadata.extractor != "gallery-dl:facebook:profile_tabs" or metadata.media_type is not MediaType.PROFILE:
+        return ()
+    return tuple(entry for entry in metadata.entries if entry.url)
+
+
 def _profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:
-    """Return selectable profile tabs for supported platforms (YouTube, Instagram)."""
-    return _youtube_profile_tabs(metadata) or _instagram_profile_tabs(metadata)
+    """Return selectable profile tabs for supported platforms (YouTube, Instagram, Facebook)."""
+    return (
+        _youtube_profile_tabs(metadata)
+        or _instagram_profile_tabs(metadata)
+        or _facebook_profile_tabs(metadata)
+    )
 
 
 def _is_bare_youtube_profile_url(url: str) -> bool:
@@ -2945,6 +2966,9 @@ def _combine_profile_tabs(
     extra_updates: dict[str, Any] = {}
     if root_metadata.extractor == "gallery-dl:instagram:profile_tabs":
         extra_updates["extractor"] = "gallery-dl:instagram:user"
+        extra_updates["media_type"] = MediaType.COLLECTION
+    elif root_metadata.extractor == "gallery-dl:facebook:profile_tabs":
+        extra_updates["extractor"] = "gallery-dl:facebook:user"
         extra_updates["media_type"] = MediaType.COLLECTION
     combined = replace(
         root_metadata,
