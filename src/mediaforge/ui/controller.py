@@ -448,18 +448,11 @@ class ApplicationController(QObject):
         )
 
     def _handle_system_color_scheme_changed(self, scheme: Qt.ColorScheme) -> None:
-        """Dynamically adapt when Windows 11 switches between Dark and Light mode.
-
-        Note: 'system' is a legacy preference value.  New settings always store
-        one of the four concrete themes (light, dark, windows_light, windows_dark).
-        This handler is retained for backward-compat with un-migrated settings files.
-        """
+        """Dynamically adapt when Windows 11 switches between Dark and Light mode."""
         current = str(self.settings.theme).lower().strip()
         if current == "system":
-            self.logger.info("Legacy 'system' theme detected – OS scheme changed: %s", scheme)
-            applied = apply_theme(self.app, "system")
-            # Persist the resolved concrete theme so 'system' is migrated away
-            self.settings.theme = applied
+            self.logger.info("System theme active — OS scheme changed: %s", scheme)
+            apply_theme(self.app, "system")
             if hasattr(self.window, "refresh_icons"):
                 self.window.refresh_icons()
 

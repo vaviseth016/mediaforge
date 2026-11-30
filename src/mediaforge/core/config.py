@@ -16,14 +16,15 @@ from typing import Any
 from .constants import SETTINGS_SCHEMA_VERSION
 from .errors import SettingsCorruptError, SettingsError, SettingsVersionError
 
-_THEMES = frozenset({"light", "dark", "windows_light", "windows_dark"})
+_THEMES = frozenset({"system", "light", "dark"})
 # Legacy values that are auto-migrated to a valid theme on load
 _LEGACY_THEME_MIGRATIONS: dict[str, str] = {
-    "system": "light",
-    "default": "light",
-    "auto": "light",
-    "fluent_light": "windows_light",
-    "fluent_dark": "windows_dark",
+    "default": "system",
+    "auto": "system",
+    "windows_light": "light",
+    "windows_dark": "dark",
+    "fluent_light": "light",
+    "fluent_dark": "dark",
 }
 _LAUNCH_BEHAVIORS = frozenset({"normal", "minimized", "tray"})
 _MINI_WIDGET_MODES = frozenset({"auto", "always", "off"})
@@ -69,7 +70,7 @@ class Settings:
 
     # General
     language: str = "en"
-    theme: str = "light"
+    theme: str = "system"
     launch_behavior: str = "normal"
     close_to_tray: bool = True
     minimize_to_tray: bool = True
@@ -395,8 +396,14 @@ def _migrate_document(document: dict[str, Any]) -> dict[str, Any]:
             f"{SETTINGS_SCHEMA_VERSION}."
         )
     theme = document.get("theme")
-    if theme and theme not in _THEMES:
-        document["theme"] = _LEGACY_THEME_MIGRATIONS.get(theme, "light")
+    if isinstance(theme, str):
+        norm = theme.strip().lower().replace("-", "_").replace(" ", "_")
+        if norm not in _THEMES:
+            document["theme"] = _LEGACY_THEME_MIGRATIONS.get(norm, "system")
+        elif norm != theme:
+            document["theme"] = norm
+    elif theme is not None and theme not in _THEMES:
+        document["theme"] = "system"
     if raw_version == 0:
         renames: dict[str, str] = {
             "download_folder": "download_directory",

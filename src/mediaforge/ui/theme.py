@@ -1,10 +1,9 @@
-"""Application colour themes and style-sheet generation — 4-Theme System.
+"""Application colour themes and style-sheet generation — 3-Mode Fluent System.
 
 Themes:
-    light          — Professional modern light interface
-    dark           — Professional modern dark interface
-    windows_light  — Windows 11 Fluent-inspired light interface
-    windows_dark   — Windows 11 Fluent-inspired dark interface
+    system  — Follow Windows Light/Dark mode automatically (System Auto)
+    light   — Professional modern Windows 11 Fluent light interface
+    dark    — Professional modern Windows 11 Fluent dark interface
 
 Theme selection flows:
     Settings.theme  →  apply_theme(app, pref)
@@ -178,122 +177,25 @@ DARK = ThemeColors(
     header_lcd_border="#383838",
 )
 
-# ═══════════════════════════════════════════════════════════════════════════
-# THEME 3 — Windows Light
-# Modern Windows 11 Fluent-inspired light interface.
-# Fluent surfaces, rounded controls, soft depth, clear interaction states.
-# ═══════════════════════════════════════════════════════════════════════════
-WINDOWS_LIGHT = ThemeColors(
-    window="#f0f0f0",
-    surface="#fafafa",
-    raised="#f2f2f2",
-    surface_elevated="#ffffff",
-    sidebar="#e8e8e8",
-
-    text="#1a1a1a",
-    muted="#636363",
-    text_disabled="#ababab",
-
-    border="#d9d9d9",
-    border_strong="#b0b0b0",
-
-    accent="#0067c0",
-    accent_hover="#1074cc",
-    accent_text="#ffffff",
-    icon_on_accent="#ffffff",
-    selection="#0067c0",
-
-    success="#0f7b0f",
-    success_bg="rgba(15, 123, 15, 0.08)",
-    success_border="rgba(15, 123, 15, 0.26)",
-    warning="#8a5000",
-    warning_bg="rgba(138, 80, 0, 0.08)",
-    warning_border="rgba(138, 80, 0, 0.26)",
-    danger="#c42b1c",
-    danger_bg="rgba(196, 43, 28, 0.08)",
-    danger_border="rgba(196, 43, 28, 0.26)",
-    danger_hover_bg="rgba(196, 43, 28, 0.12)",
-    info="#0067c0",
-    info_bg="rgba(0, 103, 192, 0.08)",
-    info_border="rgba(0, 103, 192, 0.26)",
-
-    table_row_hover="#edf4fb",
-
-    shadow_sm="0 2px 4px rgba(0,0,0,0.10), 0 0 1px rgba(0,0,0,0.06)",
-    shadow_md="0 8px 20px rgba(0,0,0,0.14), 0 0 2px rgba(0,0,0,0.08)",
-
-    header_lcd="#ffffff",
-    header_lcd_border="#d9d9d9",
-)
-
-# ═══════════════════════════════════════════════════════════════════════════
-# THEME 4 — Windows Dark
-# Modern Windows 11 Fluent-inspired dark interface.
-# Dark Fluent surfaces, subtle elevation, strong focus visibility.
-# ═══════════════════════════════════════════════════════════════════════════
-WINDOWS_DARK = ThemeColors(
-    window="#1c1c1c",
-    surface="#272727",
-    raised="#303030",
-    surface_elevated="#2c2c2c",
-    sidebar="#1a1a1a",
-
-    text="#f5f5f5",
-    muted="#9a9a9a",
-    text_disabled="#555555",
-
-    border="#3a3a3a",
-    border_strong="#545454",
-
-    accent="#60cdff",
-    accent_hover="#78d6ff",
-    accent_text="#000000",
-    icon_on_accent="#000000",
-    selection="#60cdff",
-
-    success="#6ccb5f",
-    success_bg="rgba(108, 203, 95, 0.12)",
-    success_border="rgba(108, 203, 95, 0.30)",
-    warning="#fce100",
-    warning_bg="rgba(252, 225, 0, 0.12)",
-    warning_border="rgba(252, 225, 0, 0.30)",
-    danger="#ff99a4",
-    danger_bg="rgba(255, 153, 164, 0.12)",
-    danger_border="rgba(255, 153, 164, 0.30)",
-    danger_hover_bg="rgba(255, 153, 164, 0.20)",
-    info="#60cdff",
-    info_bg="rgba(96, 205, 255, 0.12)",
-    info_border="rgba(96, 205, 255, 0.30)",
-
-    table_row_hover="#2c2c2c",
-
-    shadow_sm="0 2px 6px rgba(0,0,0,0.40)",
-    shadow_md="0 8px 24px rgba(0,0,0,0.60)",
-
-    header_lcd="#252525",
-    header_lcd_border="#3a3a3a",
-)
-
 # Backward-compatibility aliases (keep so nothing that imports them breaks)
+WINDOWS_LIGHT = LIGHT
+WINDOWS_DARK = DARK
 FLUENT_CRIMSON = DARK
 TITANIUM_GOLD = DARK
 APPLE_MUSIC = DARK
 KHMER_ROYAL = DARK
 
-# Map of all available theme names → ThemeColors
+# Map of concrete resolved theme names → ThemeColors
 ALL_THEMES: dict[str, ThemeColors] = {
     "light": LIGHT,
     "dark": DARK,
-    "windows_light": WINDOWS_LIGHT,
-    "windows_dark": WINDOWS_DARK,
 }
 
-# Human-readable display labels for Settings UI — exactly 4 selectable themes
+# Human-readable display labels for Settings UI — 3 standard choices
 THEME_DISPLAY_NAMES: dict[str, str] = {
+    "system": "System (Auto)",
     "light": "Light",
     "dark": "Dark",
-    "windows_light": "Windows Light",
-    "windows_dark": "Windows Dark",
 }
 
 _FONT_FAMILIES: tuple[str, ...] | None = None
@@ -349,27 +251,48 @@ def configure_application_font(app: QApplication) -> tuple[str, ...]:
     return _FONT_FAMILIES
 
 
+def _detect_windows_dark_mode() -> bool:
+    """Return True if Windows Personalize AppsUseLightTheme registry key is 0."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return int(value) == 0
+    except Exception:
+        return False
+
+
 def resolve_theme(preference: str, app: QApplication) -> tuple[str, ThemeColors]:
     """Resolve a theme preference string into a concrete (name, ThemeColors) pair.
 
     Valid preferences:
-        "light"         → professional light
-        "dark"          → professional dark
-        "windows_light" → Windows 11 Fluent light
-        "windows_dark"  → Windows 11 Fluent dark
+        "system" → follow OS Light/Dark color scheme automatically
+        "light"  → Windows 11 Fluent light
+        "dark"   → Windows 11 Fluent dark
 
-    Legacy compatibility:
-        "system"        → auto-detect from Windows color scheme (migrated on save)
+    Legacy aliases ("windows_light", "windows_dark", "fluent_*", "auto", "default")
+    are mapped cleanly to their canonical theme.
     """
     normalized = preference.lower().strip().replace("-", "_").replace(" ", "_")
 
-    if normalized == "system":
-        # Legacy backward compatibility — resolve once, then persist concrete choice
+    if normalized in ("system", "auto", "default"):
         scheme = app.styleHints().colorScheme()
         if scheme == Qt.ColorScheme.Dark:
-            normalized = "windows_dark"
+            normalized = "dark"
+        elif scheme == Qt.ColorScheme.Light:
+            normalized = "light"
         else:
-            normalized = "windows_light"
+            normalized = "dark" if _detect_windows_dark_mode() else "light"
+    elif normalized in ("windows_light", "fluent_light"):
+        normalized = "light"
+    elif normalized in ("windows_dark", "fluent_dark"):
+        normalized = "dark"
 
     resolved = ALL_THEMES.get(normalized)
     if resolved is None:
@@ -486,12 +409,11 @@ def _primary_font(families: tuple[str, ...]) -> str:
 
 
 def _style_sheet(c: ThemeColors, primary_font: str, theme_name: str = "") -> str:
-    # Whether this is a Windows-variant theme (slightly larger radius on some elements)
-    is_win = theme_name in ("windows_light", "windows_dark")
-    card_radius = "8px" if not is_win else "8px"
+    # Unified Windows 11 Fluent geometry across both Light and Dark themes
+    card_radius = "8px"
     menu_radius = "8px"
-    btn_radius = "4px" if not is_win else "6px"
-    input_radius = "4px" if not is_win else "6px"
+    btn_radius = "6px"
+    input_radius = "6px"
 
     icon_candidates = [
         (Path(sys._MEIPASS) / "mediaforge" / "resources" / "icons")

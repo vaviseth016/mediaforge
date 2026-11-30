@@ -131,10 +131,9 @@ class SettingsPage(QWidget):
     def _general_tab(self) -> QWidget:
         self.theme = self._combo(
             [
+                ("System (Auto)", "system"),
                 ("Light", "light"),
                 ("Dark", "dark"),
-                ("Windows Light", "windows_light"),
-                ("Windows Dark", "windows_dark"),
             ]
         )
         self.theme.currentIndexChanged.connect(
@@ -179,7 +178,7 @@ class SettingsPage(QWidget):
         ext_buttons_row.addWidget(guide_btn)
 
         cards = [
-            SettingsCard(tr("Appearance Theme"), tr("Choose between Light, Dark, Windows Light, or Windows Dark"), self.theme, icon_name="sliders"),
+            SettingsCard(tr("Appearance Theme"), tr("Follow Windows Light/Dark mode automatically, or choose Light or Dark"), self.theme, icon_name="sliders"),
             SettingsCard(tr("Language"), tr("Interface language for labels, dialogs, and messages"), self.language, icon_name="settings"),
             SettingsCard(tr("Clipboard Monitor"), tr("Automatically detect supported media links from clipboard"), self.clipboard, icon_name="paste"),
             SettingsCard(
@@ -501,9 +500,13 @@ class SettingsPage(QWidget):
         return self._tab_container(cards)
 
     def load_settings(self, settings: object) -> None:
-        raw_theme = str(_value(settings, "theme", "light"))
-        if raw_theme not in ("light", "dark", "windows_light", "windows_dark"):
+        raw_theme = str(_value(settings, "theme", "system")).lower().strip()
+        if raw_theme in ("windows_light", "fluent_light"):
             raw_theme = "light"
+        elif raw_theme in ("windows_dark", "fluent_dark"):
+            raw_theme = "dark"
+        elif raw_theme not in ("system", "light", "dark"):
+            raw_theme = "system"
         self._set_combo(self.theme, raw_theme)
         self._set_combo(self.language, _value(settings, "language", "en"))
         self.clipboard.setChecked(bool(_value(settings, "clipboard_detection", False)))

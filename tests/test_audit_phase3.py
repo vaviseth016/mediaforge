@@ -1509,3 +1509,42 @@ def test_p2_about_page_fluent_pro_developer_and_clean_components(tmp_path: Path)
         assert page.components_summary_badge.text() == "7 / 7 Ready"
     finally:
         page.deleteLater()
+
+
+def test_p2_theme_system_auto_and_legacy_migration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 3-mode themes (System Auto, Light, Dark) and legacy windows_* migration."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from mediaforge.core import config as cfg
+    from mediaforge.ui import theme as th
+    from mediaforge.ui.pages.settings import SettingsPage
+
+    assert cfg.Settings().theme == "system"
+    assert cfg._THEMES == frozenset({"system", "light", "dark"})
+
+    assert cfg._migrate_document({"schema_version": cfg.SETTINGS_SCHEMA_VERSION, "theme": "windows_light"})["theme"] == "light"
+    assert cfg._migrate_document({"schema_version": cfg.SETTINGS_SCHEMA_VERSION, "theme": "windows_dark"})["theme"] == "dark"
+    assert cfg._migrate_document({"schema_version": cfg.SETTINGS_SCHEMA_VERSION, "theme": "auto"})["theme"] == "system"
+
+    app = QApplication.instance() or QApplication([])
+    hints = app.styleHints()
+
+    monkeypatch.setattr(hints, "colorScheme", lambda: Qt.ColorScheme.Dark)
+    assert th.resolve_theme("system", app) == ("dark", th.DARK)
+
+    monkeypatch.setattr(hints, "colorScheme", lambda: Qt.ColorScheme.Light)
+    assert th.resolve_theme("system", app) == ("light", th.LIGHT)
+
+    assert th.resolve_theme("windows_dark", app) == ("dark", th.DARK)
+    assert th.resolve_theme("windows_light", app) == ("light", th.LIGHT)
+
+    sp = SettingsPage()
+    try:
+        items = [(sp.theme.itemText(i), sp.theme.itemData(i)) for i in range(sp.theme.count())]
+        assert items == [
+            ("System (Auto)", "system"),
+            ("Light", "light"),
+            ("Dark", "dark"),
+        ]
+    finally:
+        sp.deleteLater()
