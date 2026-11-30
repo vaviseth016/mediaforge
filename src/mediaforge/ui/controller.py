@@ -54,6 +54,7 @@ from mediaforge.downloader.gallery_dl_backend import (
     is_gallery_dl_candidate,
     is_tiktok_short_url,
     resolve_tiktok_short_url,
+    _is_direct_cdn_media_url,
     _parse_instagram_profile_url,
 )
 from mediaforge.downloader.torrent_downloader import is_torrent_candidate
@@ -1174,7 +1175,7 @@ class ApplicationController(QObject):
         metadata = values.get("metadata")
         if isinstance(metadata, MediaMetadata) and metadata.entries:
             self._pending_collection_options = values
-            profile_tabs = _youtube_profile_tabs(metadata)
+            profile_tabs = _profile_tabs(metadata)
             if profile_tabs:
                 self.window.collection_page.set_collection(
                     metadata,
@@ -1208,6 +1209,14 @@ class ApplicationController(QObject):
             if "metadata" in payload and payload["metadata"] is not None:
                 values["metadata"] = payload["metadata"]
         metadata = values.get("metadata")
+        if isinstance(metadata, MediaMetadata) and _profile_tabs(metadata):
+            if not selected_entries:
+                QMessageBox.information(
+                    self.window, tr("Nothing selected"), tr("Select at least one profile tab.")
+                )
+                return
+            self._load_profile_tabs(metadata, selected_entries)
+            return
         if isinstance(metadata, MediaMetadata) and (
             metadata.extractor in ("kisskh", "flickreels")
             or metadata.extractor == "instagram"
@@ -1257,8 +1266,12 @@ class ApplicationController(QObject):
                     display_title=item_title,
                 )
                 job = DownloadJob(request)
-                if metadata.extractor.startswith("gallery-dl") and not is_gallery_dl_candidate(entry.url):
-                    # Preserve gallery-dl engine routing for direct CDN carousel slides
+                if (
+                    metadata.extractor.startswith("gallery-dl")
+                    and _is_direct_cdn_media_url(entry.url)
+                    and not is_gallery_dl_candidate(entry.url)
+                ):
+                    # Preserve gallery-dl engine routing for direct CDN carousel/story slides
                     # (e.g. pbs.twimg.com/...?format=jpg or scontent...cdninstagram.com/...mp4)
                     job.attach_metadata(
                         MediaMetadata(
@@ -1271,8 +1284,10 @@ class ApplicationController(QObject):
                         )
                     )
                 self.queue.add(job)
+            self._profile_tabs_by_url.clear()
+            self._profile_entry_sources.clear()
             self.window.show_page("queue")
-            is_profile = "user" in metadata.extractor
+            is_profile = "user" in metadata.extractor or "instagram" in metadata.extractor
             entry_types = {e.media_type for e in selected_entries}
             if is_profile or len(entry_types) > 1:
                 count_label = tr("item(s)")
@@ -1285,14 +1300,6 @@ class ApplicationController(QObject):
             else:
                 count_label = tr("episode(s)")
             self.window.set_status(f"Added {len(selected_entries)} {count_label} to queue", 5000)
-            return
-        if isinstance(metadata, MediaMetadata) and _youtube_profile_tabs(metadata):
-            if not selected_entries:
-                QMessageBox.information(
-                    self.window, tr("Nothing selected"), tr("Select at least one profile tab.")
-                )
-                return
-            self._load_profile_tabs(metadata, selected_entries)
             return
         if self._profile_entry_sources:
             self._queue_profile_selection(values, selected_entries)
@@ -1314,7 +1321,7 @@ class ApplicationController(QObject):
             return
         self.window.collection_page.show_loading(
             tr(
-                "Loading videos from {count} selected profile tabs…",
+                "Loading items from {count} selected profile tabs…",
                 count=f"{len(valid_tabs):,}",
             )
         )
@@ -1329,8 +1336,14 @@ class ApplicationController(QObject):
 
             results: list[MediaMetadata] = []
             failures: list[str] = []
+            # Serialize gallery-dl tab fetches (gallery-dl mutates module-level config)
+            worker_count = (
+                1
+                if root_metadata.extractor.startswith("gallery-dl:")
+                else min(3, len(valid_tabs))
+            )
             with ThreadPoolExecutor(
-                max_workers=min(3, len(valid_tabs)), thread_name_prefix="mediaforge-profile"
+                max_workers=worker_count, thread_name_prefix="mediaforge-profile"
             ) as executor:
                 futures = [executor.submit(analyze_tab, entry) for entry in valid_tabs]
                 for entry, future in zip(valid_tabs, futures, strict=True):
@@ -2897,6 +2910,18 @@ def _youtube_profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:
     return tuple(accepted)
 
 
+def _instagram_profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:
+    """Return selectable tabs when an Instagram profile root is analyzed."""
+    if metadata.extractor != "gallery-dl:instagram:profile_tabs" or metadata.media_type is not MediaType.PROFILE:
+        return ()
+    return tuple(entry for entry in metadata.entries if entry.url)
+
+
+def _profile_tabs(metadata: MediaMetadata) -> tuple[MediaEntry, ...]:
+    """Return selectable profile tabs for supported platforms (YouTube, Instagram)."""
+    return _youtube_profile_tabs(metadata) or _instagram_profile_tabs(metadata)
+
+
 def _is_bare_youtube_profile_url(url: str) -> bool:
     """Identify profile roots that require tab selection, including Quick Download."""
 
@@ -2917,11 +2942,16 @@ def _combine_profile_tabs(
     root_metadata: MediaMetadata, tabs: tuple[MediaMetadata, ...]
 ) -> tuple[MediaMetadata, dict[int, str]]:
     entries = tuple(entry for tab in tabs for entry in tab.entries)
+    extra_updates: dict[str, Any] = {}
+    if root_metadata.extractor == "gallery-dl:instagram:profile_tabs":
+        extra_updates["extractor"] = "gallery-dl:instagram:user"
+        extra_updates["media_type"] = MediaType.COLLECTION
     combined = replace(
         root_metadata,
         title=f"{root_metadata.title} — Profile media",
         entries=entries,
         playlist_count=len(entries),
+        **extra_updates,
     )
     sources = {id(entry): tab.source_url for tab in tabs for entry in tab.entries}
     return combined, sources

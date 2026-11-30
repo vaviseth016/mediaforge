@@ -1548,3 +1548,128 @@ def test_p2_theme_system_auto_and_legacy_migration(monkeypatch: pytest.MonkeyPat
         ]
     finally:
         sp.deleteLater()
+
+
+def test_p2_instagram_profile_tabs_and_mixed_carousel_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Instagram profile tab selector, Stories/Highlights, and Carousel vs Reel routing."""
+    from gallery_dl import extractor as gd_extractor
+    from gallery_dl.job import Message
+    from mediaforge.downloader import gallery_dl_backend as gdl
+    from mediaforge.downloader.models import MediaType
+    from mediaforge.ui import controller as ctrl
+
+    # 1. URL parsing across profile root, tabs, and single story
+    assert gdl._parse_instagram_profile_tab("https://www.instagram.com/chhing4488/") == ("chhing4488", None)
+    assert gdl._parse_instagram_profile_tab("https://www.instagram.com/chhing4488/posts/") == ("chhing4488", "posts")
+    assert gdl._parse_instagram_profile_tab("https://www.instagram.com/chhing4488/reels/") == ("chhing4488", "reels")
+    assert gdl._parse_instagram_profile_tab("https://www.instagram.com/stories/chhing4488/") == ("chhing4488", "stories")
+    assert gdl._parse_instagram_profile_tab("https://www.instagram.com/stories/chhing4488/123456/") == (None, None)
+    assert gdl._parse_instagram_profile_tab("https://www.instagram.com/chhing4488/highlights/") == ("chhing4488", "highlights")
+
+    # 2. Bare profile analyze returns 4 selectable tabs (zero network) + controller tab detection
+    root_meta = gdl.GalleryDlAnalyzer().analyze("https://www.instagram.com/chhing4488/")
+    assert root_meta.media_type is MediaType.PROFILE
+    assert root_meta.extractor == "gallery-dl:instagram:profile_tabs"
+    assert [e.url for e in root_meta.entries] == [
+        "https://www.instagram.com/chhing4488/posts/",
+        "https://www.instagram.com/chhing4488/reels/",
+        "https://www.instagram.com/stories/chhing4488/",
+        "https://www.instagram.com/chhing4488/highlights/",
+    ]
+    assert len(ctrl._profile_tabs(root_meta)) == 4
+
+    # 3. _extract_instagram_profile keeps mixed Carousel on /p/ (not /reel/), Reels on /reel/, Photos on /p/
+    class _FakeExtractor:
+        def __init__(self, items_list: list[tuple[int, str, dict[str, object]]]) -> None:
+            self._items = items_list
+
+        def initialize(self) -> None:
+            pass
+
+        def items(self):  # type: ignore[no-untyped-def]
+            return iter(self._items)
+
+    posts_items = [
+        (
+            Message.Url,
+            "https://scontent.cdninstagram.com/slide1.mp4",
+            {
+                "post_shortcode": "CAROUSEL1",
+                "count": 3,
+                "video_url": "https://scontent.cdninstagram.com/slide1.mp4",
+                "description": "Mixed holiday album",
+                "user": {"username": "chhing4488", "full_name": "Chhing"},
+            },
+        ),
+        (
+            Message.Url,
+            "https://scontent.cdninstagram.com/reel1.mp4",
+            {
+                "post_shortcode": "REEL1",
+                "count": 1,
+                "type": "reel",
+                "video_url": "https://scontent.cdninstagram.com/reel1.mp4",
+                "description": "Dance reel",
+            },
+        ),
+        (
+            Message.Url,
+            "https://scontent.cdninstagram.com/photo1.jpg",
+            {
+                "post_shortcode": "PHOTO1",
+                "count": 1,
+                "display_url": "https://scontent.cdninstagram.com/photo1.jpg",
+                "description": "Portrait shot",
+            },
+        ),
+    ]
+    monkeypatch.setattr(gd_extractor, "find", lambda _u: _FakeExtractor(posts_items))
+    posts_meta = gdl._extract_instagram_profile("https://www.instagram.com/chhing4488/posts/", "chhing4488", tab="posts")
+    assert [e.url for e in posts_meta.entries] == [
+        "https://www.instagram.com/p/CAROUSEL1/",
+        "https://www.instagram.com/reel/REEL1/",
+        "https://www.instagram.com/p/PHOTO1/",
+    ]
+    assert [e.media_type for e in posts_meta.entries] == [MediaType.COLLECTION, MediaType.VIDEO, MediaType.IMAGE]
+    assert posts_meta.entries[0].title.startswith("[Carousel]")
+    assert posts_meta.entries[1].title.startswith("[Reel]")
+    assert posts_meta.entries[2].title.startswith("[Photo]")
+
+    # 4. Stories & Highlights deduplicate by media_id and produce Story/Highlight badges
+    story_items = [
+        (
+            Message.Url,
+            "https://scontent.cdninstagram.com/story_vid.mp4",
+            {"media_id": "st_1", "extension": "mp4", "video_duration": 12},
+        ),
+        (
+            Message.Url,
+            "https://scontent.cdninstagram.com/story_vid.mp4",
+            {"media_id": "st_1", "extension": "mp4", "video_duration": 12},
+        ),
+    ]
+    monkeypatch.setattr(gd_extractor, "find", lambda _u: _FakeExtractor(story_items))
+    story_meta = gdl._extract_instagram_profile("https://www.instagram.com/stories/chhing4488/", "chhing4488", tab="stories")
+    assert len(story_meta.entries) == 1
+    assert story_meta.entries[0].media_type is MediaType.VIDEO
+    assert story_meta.entries[0].title.startswith("[Story Video]")
+
+    hl_items = [
+        (
+            Message.Url,
+            "https://scontent.cdninstagram.com/hl_photo.jpg",
+            {"media_id": "hl_1", "extension": "jpg", "highlight_title": "Trips 2026"},
+        ),
+    ]
+    monkeypatch.setattr(gd_extractor, "find", lambda _u: _FakeExtractor(hl_items))
+    hl_meta = gdl._extract_instagram_profile("https://www.instagram.com/chhing4488/highlights/", "chhing4488", tab="highlights")
+    assert len(hl_meta.entries) == 1
+    assert hl_meta.entries[0].media_type is MediaType.IMAGE
+    assert hl_meta.entries[0].title == "[Highlight Photo] Trips 2026"
+
+    # 5. _combine_profile_tabs turns Instagram tabs into downloadable COLLECTION (no recursive tabs)
+    combined, _sources = ctrl._combine_profile_tabs(root_meta, (posts_meta, story_meta, hl_meta))
+    assert combined.extractor == "gallery-dl:instagram:user"
+    assert combined.media_type is MediaType.COLLECTION
+    assert len(combined.entries) == 5
+    assert ctrl._profile_tabs(combined) == ()

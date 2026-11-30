@@ -526,24 +526,126 @@ def _download_direct_image(
     return dest
 
 
-def _parse_instagram_profile_url(url: str) -> tuple[bool, str | None]:
-    """Check if URL points to an Instagram user profile."""
+_INSTAGRAM_PROFILE_RESERVED: frozenset[str] = frozenset(
+    {
+        "p",
+        "reel",
+        "reels",
+        "tv",
+        "stories",
+        "explore",
+        "accounts",
+        "direct",
+        "developer",
+        "api",
+        "about",
+        "legal",
+        "directory",
+        "graphql",
+        "ajax",
+        "static",
+        "challenge",
+        "login",
+        "emails",
+    }
+)
+_INSTAGRAM_PROFILE_TABS: frozenset[str] = frozenset(
+    {"posts", "reels", "stories", "highlights", "tagged"}
+)
+
+
+def _parse_instagram_profile_tab(url: str) -> tuple[str | None, str | None]:
+    """Return ``(username, tab)`` if *url* is an Instagram profile root or feed tab.
+
+    Returns ``(username, None)`` for bare profile roots like
+    ``https://www.instagram.com/chhing4488/``, ``(username, tab)`` for tab URLs
+    (``/posts/``, ``/reels/``, ``/stories/<user>/``, ``/highlights/``, ``/tagged/``),
+    or ``(None, None)`` for individual posts, reels, or single stories.
+    """
     from urllib.parse import urlsplit
-    parts = urlsplit(url)
-    if "instagram.com" not in parts.netloc.lower():
-        return False, None
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None, None
+    if "instagram.com" not in (parts.netloc or "").lower():
+        return None, None
     segments = [s for s in parts.path.strip("/").split("/") if s]
     if not segments:
-        return False, None
-    reserved = {
-        "p", "reel", "reels", "tv", "stories", "explore", "accounts",
-        "direct", "developer", "api", "about", "legal", "directory",
-        "graphql", "ajax", "static", "challenge", "login", "emails",
-    }
+        return None, None
     first = segments[0].lower()
-    if first in reserved:
-        return False, None
-    return True, segments[0]
+    if (
+        len(segments) == 2
+        and first == "stories"
+        and segments[1].lower() not in {"highlights", "archive"}
+    ):
+        return segments[1], "stories"
+    if first in _INSTAGRAM_PROFILE_RESERVED:
+        return None, None
+    if len(segments) == 1:
+        return segments[0], None
+    if len(segments) == 2 and segments[1].lower() in _INSTAGRAM_PROFILE_TABS:
+        return segments[0], segments[1].lower()
+    return None, None
+
+
+def _parse_instagram_profile_url(url: str) -> tuple[bool, str | None]:
+    """Check if URL points to an Instagram user profile or profile tab."""
+    username, _tab = _parse_instagram_profile_tab(url)
+    return (username is not None), username
+
+
+def _build_instagram_profile_tabs(url: str, username: str) -> MediaMetadata:
+    """Return selectable Instagram profile tabs (Posts, Reels, Stories, Highlights)."""
+    clean_user = username.lstrip("@")
+    base = f"https://www.instagram.com/{clean_user}"
+    entries = (
+        MediaEntry(
+            media_id=f"{clean_user}_posts",
+            title="Posts (Photos, Videos & Carousels)",
+            url=f"{base}/posts/",
+            index=1,
+            uploader=clean_user,
+            media_type=MediaType.COLLECTION,
+        ),
+        MediaEntry(
+            media_id=f"{clean_user}_reels",
+            title="Reels (Short Videos)",
+            url=f"{base}/reels/",
+            index=2,
+            uploader=clean_user,
+            media_type=MediaType.COLLECTION,
+        ),
+        MediaEntry(
+            media_id=f"{clean_user}_stories",
+            title="Stories (24h Active Stories)",
+            url=f"https://www.instagram.com/stories/{clean_user}/",
+            index=3,
+            uploader=clean_user,
+            media_type=MediaType.COLLECTION,
+        ),
+        MediaEntry(
+            media_id=f"{clean_user}_highlights",
+            title="Highlights (Saved Stories)",
+            url=f"{base}/highlights/",
+            index=4,
+            uploader=clean_user,
+            media_type=MediaType.COLLECTION,
+        ),
+    )
+    return MediaMetadata(
+        media_id=f"instagram_profile_{clean_user}",
+        source_url=url,
+        title=f"@{clean_user} — Instagram Profile",
+        extractor="gallery-dl:instagram:profile_tabs",
+        media_type=MediaType.PROFILE,
+        webpage_url=f"{base}/",
+        uploader=clean_user,
+        uploader_id=clean_user,
+        entries=entries,
+        playlist_count=len(entries),
+        estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+    )
 
 
 def _extract_instagram_profile(
@@ -553,89 +655,180 @@ def _extract_instagram_profile(
     cookies: Any | None = None,
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
-    max_entries: int = 50,
+    tab: str = "posts",
+    max_entries: int = 100,
 ) -> MediaMetadata:
-    """Extract posts and reels from an Instagram profile feed as a collection."""
+    """Extract items from a specific Instagram profile tab (posts, reels, stories, highlights, tagged)."""
     if token:
         token.raise_if_cancelled()
 
+    import io
+    import sys
     from gallery_dl import extractor as gd_extractor
     from gallery_dl.job import Message
 
     if cookies is not None:
         _apply_gallery_dl_cookies(cookies)
 
-    # Use /posts/ feed tab which targets PolarisProfilePostsTabContentQuery_connection
-    feed_url = f"https://www.instagram.com/{username}/posts/"
+    normalized_tab = tab.lower().strip() if tab else "posts"
+    if normalized_tab not in _INSTAGRAM_PROFILE_TABS:
+        normalized_tab = "posts"
+
+    tab_urls = {
+        "posts": f"https://www.instagram.com/{username}/posts/",
+        "reels": f"https://www.instagram.com/{username}/reels/",
+        "stories": f"https://www.instagram.com/stories/{username}/",
+        "highlights": f"https://www.instagram.com/{username}/highlights/",
+        "tagged": f"https://www.instagram.com/{username}/tagged/",
+    }
+    feed_url = tab_urls[normalized_tab]
     extr = gd_extractor.find(feed_url)
-    if extr is None:
+    if extr is None and normalized_tab == "posts":
         extr = gd_extractor.find(f"https://www.instagram.com/{username}/")
     if extr is None:
         raise DownloaderError(
             ErrorCategory.INVALID_URL,
-            f"Cannot find extractor for Instagram profile: {url}",
+            f"Cannot find extractor for Instagram {normalized_tab}: {url}",
         )
 
     extr.initialize()
 
-    seen_posts: set[str] = set()
+    seen_ids: set[str] = set()
     entries: list[MediaEntry] = []
     thumbnails: list[ThumbnailInfo] = []
     uploader_name = username
     profile_pic: str | None = None
+    is_story_feed = normalized_tab in ("stories", "highlights")
 
     _safe_emit(
         progress_callback,
         ProgressEvent(
             request_id=request_id or uuid4(),
             stage=DownloadStage.ANALYZING,
-            message=f"Fetching posts from @{username}…",
+            message=f"Fetching {normalized_tab} from @{username}…",
             percent=15.0,
         ),
         _log,
     )
 
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    if sys.stdout is None:
+        sys.stdout = io.StringIO()
+    if sys.stderr is None:
+        sys.stderr = io.StringIO()
     try:
-        for msg, _u, data in extr.items():
+        for msg, item_u, data in extr.items():
             if token:
                 token.raise_if_cancelled()
 
             # Message.Url (3) yields {**post, **file} containing display_url and post metadata
             if msg == Message.Url and isinstance(data, dict):
-                shortcode = data.get("post_shortcode") or data.get("shortcode") or ""
-                post_id = str(shortcode or data.get("post_id") or data.get("pk") or "")
-                if not post_id or post_id in seen_posts:
-                    continue
-                seen_posts.add(post_id)
-
                 user_info = data.get("user") or {}
                 if isinstance(user_info, dict):
                     uploader_name = user_info.get("full_name") or user_info.get("username") or uploader_name
                     if not profile_pic:
                         profile_pic = user_info.get("profile_pic_url")
 
-                caption = data.get("description") or data.get("caption") or ""
-                first_line = caption.split("\n")[0].strip() if caption else ""
-                title = first_line if first_line else f"Post {shortcode or len(entries) + 1}"
-                if len(title) > 90:
-                    title = title[:87] + "…"
-
-                thumb_url = data.get("display_url")
-                post_type = str(data.get("type") or "").lower()
-                raw_post_url = str(data.get("post_url") or "")
-                is_video = post_type == "reel" or bool(data.get("video_url")) or ("/reel/" in raw_post_url)
-
-                if is_video and shortcode:
-                    post_url = f"https://www.instagram.com/reel/{shortcode}/"
-                elif raw_post_url:
-                    post_url = raw_post_url
-                elif shortcode:
-                    post_url = f"https://www.instagram.com/p/{shortcode}/"
-                else:
-                    post_url = url
-
-                upload_date = _extract_date([data])
                 idx = len(entries) + 1
+                thumb_url = data.get("display_url") or (item_u if isinstance(item_u, str) and item_u.startswith("http") else None)
+                upload_date = _extract_date([data])
+
+                if is_story_feed:
+                    media_url = (
+                        item_u
+                        if isinstance(item_u, str) and item_u.startswith("http")
+                        else str(data.get("video_url") or data.get("display_url") or "")
+                    )
+                    item_id = str(
+                        data.get("media_id")
+                        or data.get("pk")
+                        or data.get("id")
+                        or media_url
+                    )
+                    if not item_id or not media_url or item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+
+                    item_media_type, _ext, type_badge = _classify_gallery_item(media_url, data)
+                    if normalized_tab == "stories":
+                        title = f"[Story {type_badge}] @{username} {idx}"
+                    else:
+                        hl_title = str(data.get("highlight_title") or data.get("title") or "").strip()
+                        title = (
+                            f"[Highlight {type_badge}] {hl_title}"
+                            if hl_title
+                            else f"[Highlight {type_badge}] @{username} {idx}"
+                        )
+                    if len(title) > 90:
+                        title = title[:87] + "…"
+                    item_target_url = media_url
+                    entry_media_type = item_media_type
+                    duration = _int_or_none(data.get("video_duration") or data.get("duration"))
+                else:
+                    shortcode = str(data.get("post_shortcode") or data.get("shortcode") or "").strip()
+                    item_id = str(shortcode or data.get("post_id") or data.get("pk") or "")
+                    if not item_id or item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+
+                    caption = str(data.get("description") or data.get("caption") or "").strip()
+                    first_line = caption.split("\n")[0].strip() if caption else ""
+                    base_title = first_line if first_line else f"Post {shortcode or idx}"
+                    if len(base_title) > 80:
+                        base_title = base_title[:77] + "…"
+
+                    post_type = str(data.get("type") or "").lower()
+                    raw_post_url = str(data.get("post_url") or "")
+                    slide_count = _int_or_none(data.get("count")) or 1
+                    is_carousel = (
+                        slide_count > 1
+                        or post_type in ("sidecar", "carousel")
+                        or bool(data.get("sidecar_media_id"))
+                    )
+                    is_reel = (
+                        normalized_tab == "reels"
+                        or post_type == "reel"
+                        or "/reel/" in raw_post_url
+                    )
+                    is_video = (
+                        is_reel
+                        or bool(data.get("video_url"))
+                        or str(data.get("extension") or "").lower() in ("mp4", "webm", "mov")
+                    )
+
+                    if is_carousel:
+                        item_target_url = (
+                            f"https://www.instagram.com/p/{shortcode}/"
+                            if shortcode
+                            else (raw_post_url or url)
+                        )
+                        entry_media_type = MediaType.COLLECTION
+                        title = f"[Carousel] {base_title}"
+                    elif is_reel:
+                        item_target_url = (
+                            f"https://www.instagram.com/reel/{shortcode}/"
+                            if shortcode
+                            else (raw_post_url or url)
+                        )
+                        entry_media_type = MediaType.VIDEO
+                        title = f"[Reel] {base_title}"
+                    elif is_video:
+                        item_target_url = (
+                            f"https://www.instagram.com/reel/{shortcode}/"
+                            if shortcode
+                            else (raw_post_url or url)
+                        )
+                        entry_media_type = MediaType.VIDEO
+                        title = f"[Video] {base_title}"
+                    else:
+                        item_target_url = (
+                            f"https://www.instagram.com/p/{shortcode}/"
+                            if shortcode
+                            else (raw_post_url or url)
+                        )
+                        entry_media_type = MediaType.IMAGE
+                        title = f"[Photo] {base_title}"
+                    duration = _int_or_none(data.get("video_duration") or data.get("duration"))
 
                 if thumb_url and len(thumbnails) < 5:
                     thumbnails.append(ThumbnailInfo(
@@ -645,15 +838,15 @@ def _extract_instagram_profile(
                     ))
 
                 entries.append(MediaEntry(
-                    media_id=post_id,
+                    media_id=item_id,
                     title=title,
-                    url=post_url,
+                    url=item_target_url,
                     index=idx,
-                    duration_seconds=None,
+                    duration_seconds=duration,
                     thumbnail_url=thumb_url,
                     uploader=username,
                     upload_date=upload_date,
-                    media_type=MediaType.VIDEO if is_video else MediaType.POST,
+                    media_type=entry_media_type,
                 ))
 
                 if progress_callback and (idx % 5 == 0 or idx == 1):
@@ -662,8 +855,8 @@ def _extract_instagram_profile(
                         ProgressEvent(
                             request_id=request_id or uuid4(),
                             stage=DownloadStage.ANALYZING,
-                            message=f"Discovered {idx} post(s) from @{username}…",
-                            percent=min(90.0, 20.0 + float(idx * 1.5)),
+                            message=f"Discovered {idx} {normalized_tab} item(s) from @{username}…",
+                            percent=min(90.0, 20.0 + float(idx)),
                         ),
                         _log,
                     )
@@ -674,14 +867,14 @@ def _extract_instagram_profile(
     except DownloadCancelled:
         raise
     except Exception as exc:
-        _log.warning("Instagram profile items extraction stopped: %s", exc)
+        _log.warning("Instagram profile %s extraction stopped: %s", normalized_tab, exc)
         if not entries:
             is_login_redirect = "redirect to login" in str(exc).lower() or "login page" in str(exc).lower()
             msg = (
-                f"Instagram is requiring login to view @{username}'s posts. "
+                f"Instagram is requiring login to view @{username}'s {normalized_tab}. "
                 f"Instagram has temporarily restricted anonymous requests from your IP."
                 if is_login_redirect
-                else f"Failed to fetch posts from Instagram profile @{username}: {exc}"
+                else f"Failed to fetch {normalized_tab} from Instagram profile @{username}: {exc}"
             )
             sugg = (
                 "Please import your browser cookies in Settings → Network → Manage Credentials (click 'Import cookies.txt…') "
@@ -696,11 +889,22 @@ def _extract_instagram_profile(
                 suggestion=sugg,
                 retryable=True,
             ) from exc
+    finally:
+        if orig_stdout is None:
+            sys.stdout = orig_stdout
+        if orig_stderr is None:
+            sys.stderr = orig_stderr
 
     if not entries:
+        if is_story_feed:
+            raise DownloaderError(
+                ErrorCategory.EXTRACTOR_ERROR,
+                f"No active {normalized_tab} found for @{username} (or Instagram requires login cookies).",
+                suggestion="Import your browser cookies in Settings → Network → Manage Credentials to view Stories & Highlights.",
+            )
         raise DownloaderError(
             ErrorCategory.AUTHENTICATION_REQUIRED,
-            f"No posts found for Instagram profile @{username}. "
+            f"No {normalized_tab} found for Instagram profile @{username}. "
             f"Instagram is requiring authentication or the account is private.",
             suggestion="Import your browser cookies in Settings → Network → Manage Credentials to access this profile.",
         )
@@ -709,26 +913,26 @@ def _extract_instagram_profile(
         thumbnails.append(ThumbnailInfo(url=profile_pic))
 
     display_name = f"{uploader_name} (@{username})" if uploader_name and uploader_name != username else f"@{username}"
-    profile_title = f"{display_name} — Instagram Profile"
+    profile_title = f"{display_name} — {normalized_tab.title()}"
 
     _safe_emit(
         progress_callback,
         ProgressEvent(
             request_id=request_id or uuid4(),
             stage=DownloadStage.FINALIZING,
-            message=f"Found {len(entries)} items on @{username}'s profile",
+            message=f"Found {len(entries)} {normalized_tab} item(s) on @{username}'s profile",
             percent=100.0,
         ),
         _log,
     )
 
     return MediaMetadata(
-        media_id=f"instagram_user_{username}",
+        media_id=f"instagram_{normalized_tab}_{username}",
         source_url=url,
         title=profile_title,
-        extractor="gallery-dl:instagram:user",
+        extractor=f"gallery-dl:instagram:{normalized_tab}",
         media_type=MediaType.COLLECTION,
-        webpage_url=f"https://www.instagram.com/{username}/",
+        webpage_url=feed_url,
         uploader=username,
         uploader_id=username,
         thumbnails=tuple(thumbnails),
@@ -786,12 +990,15 @@ class GalleryDlAnalyzer:
         if options and hasattr(options, "cookies"):
             _apply_gallery_dl_cookies(options.cookies)
 
-        # Check if URL points to an Instagram profile
-        is_profile, username = _parse_instagram_profile_url(url)
-        if is_profile and username:
+        # Check if URL points to an Instagram profile root (returns 4 tabs) or specific tab
+        ig_user, ig_tab = _parse_instagram_profile_tab(url)
+        if ig_user and ig_tab is None:
+            return _build_instagram_profile_tabs(url, ig_user)
+        if ig_user and ig_tab is not None:
             return _extract_instagram_profile(
                 url=url,
-                username=username,
+                username=ig_user,
+                tab=ig_tab,
                 token=token,
                 cookies=getattr(options, "cookies", None) if options else None,
                 progress_callback=progress_callback,
@@ -1573,5 +1780,7 @@ __all__ = [
     "is_gallery_dl_candidate",
     "is_tiktok_short_url",
     "resolve_tiktok_short_url",
+    "_is_direct_cdn_media_url",
+    "_parse_instagram_profile_tab",
     "_parse_instagram_profile_url",
 ]
