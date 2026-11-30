@@ -992,6 +992,11 @@ class GalleryDlAnalyzer:
         ), self._logger)
 
         _load_gallery_dl()
+        try:
+            from mediaforge.services.engine_updater import ensure_urllib3_percent_re_safe
+            ensure_urllib3_percent_re_safe()
+        except Exception:
+            pass
         from gallery_dl import config as gd_config, extractor as gd_extractor  # type: ignore[import-untyped]
         from gallery_dl.job import DataJob  # type: ignore[import-untyped]
 
@@ -1354,6 +1359,11 @@ class GalleryDlDownloadEngine:
         display_title: str | None = None,
     ) -> list[Path]:
         """Execute gallery-dl download and collect output file paths."""
+        try:
+            from mediaforge.services.engine_updater import ensure_urllib3_percent_re_safe
+            ensure_urllib3_percent_re_safe()
+        except Exception:
+            pass
         from gallery_dl import config as gd_config  # type: ignore[import-untyped]
         from gallery_dl.job import DownloadJob  # type: ignore[import-untyped]
 

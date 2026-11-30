@@ -1692,3 +1692,38 @@ def test_p2_instagram_profile_tabs_and_mixed_carousel_routing(monkeypatch: pytes
     for tab_entry in routed_root.entries:
         assert _is_profile_tab_entry(tab_entry) is True
         assert _is_image_entry(tab_entry) is False
+
+
+def test_p2_urllib3_percent_re_double_wrap_healed_on_reload() -> None:
+    """Verify reloading yt_dlp in-process never leaves urllib3._PERCENT_RE double-wrapped."""
+    import urllib3.util.url as uu
+    import yt_dlp
+    from yt_dlp.networking import _requests as yreq
+    from mediaforge.services.engine_updater import (
+        EngineUpdateService,
+        ensure_urllib3_percent_re_safe,
+    )
+
+    assert yt_dlp is not None
+    orig_percent_re = uu._PERCENT_RE
+    try:
+        # Simulate nested double wrap
+        raw = orig_percent_re
+        while hasattr(raw, "re"):
+            raw = raw.re
+        uu._PERCENT_RE = yreq.Urllib3PercentREOverride(yreq.Urllib3PercentREOverride(raw))
+        with pytest.raises(AttributeError):
+            uu.parse_url("https://www.instagram.com/api/v1/?q=%20")
+
+        ensure_urllib3_percent_re_safe()
+        parsed = uu.parse_url("https://www.instagram.com/api/v1/?q=%20")
+        assert parsed.host == "www.instagram.com"
+
+        # Now reload yt_dlp via _reload_engine_modules and re-import _requests
+        EngineUpdateService._reload_engine_modules(("yt-dlp",))
+        import importlib
+        importlib.import_module("yt_dlp.networking._requests")
+        parsed2 = uu.parse_url("https://www.instagram.com/api/v1/?q=%20")
+        assert parsed2.host == "www.instagram.com"
+    finally:
+        ensure_urllib3_percent_re_safe(unwrap_all=True)

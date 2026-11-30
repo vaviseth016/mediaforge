@@ -41,6 +41,37 @@ DEFAULT_ENGINE_PACKAGES: tuple[str, ...] = ("yt-dlp", "gallery-dl")
 _RETIRED_ENGINE_MODULES: list[Any] = []
 
 
+def ensure_urllib3_percent_re_safe(*, unwrap_all: bool = False) -> None:
+    """Prevent double-wrapped ``yt_dlp.networking._requests.Urllib3PercentREOverride``.
+
+    When ``yt_dlp`` is hot-reloaded in-process, ``yt_dlp.networking._requests`` wraps
+    ``urllib3.util.url._PERCENT_RE`` in ``Urllib3PercentREOverride``. If wrapped a second time,
+    calling ``.sub()`` raises ``AttributeError: 'Urllib3PercentREOverride' object has no attribute 'sub'``.
+    Unwrapping nested wrappers restores the raw ``re.Pattern`` (or single wrapper when not reloading).
+    """
+    try:
+        uu = sys.modules.get("urllib3.util.url")
+        if uu is None:
+            return
+        cur = getattr(uu, "_PERCENT_RE", None)
+        if cur is None:
+            return
+        # If unwrap_all is False, only heal when nested (>= 2 layers of .re)
+        if not unwrap_all:
+            inner = getattr(cur, "re", None)
+            if inner is None or not hasattr(inner, "re"):
+                return
+        seen: set[int] = set()
+        raw = cur
+        while hasattr(raw, "re") and id(raw) not in seen:
+            seen.add(id(raw))
+            raw = raw.re
+        if raw is not cur:
+            uu._PERCENT_RE = raw
+    except Exception:
+        pass
+
+
 @dataclass(frozen=True, slots=True)
 class EngineVersionInfo:
     """Version comparison snapshot for a single extraction engine package."""
@@ -383,7 +414,16 @@ class EngineUpdateService:
             self._logger.info("pip returned %d; falling back to wheel hot-swap", proc.returncode)
             return self._update_via_wheel_hotswap(initial, targets, timeout=timeout)
 
-        self._reload_engine_modules()
+        # Remove older shadowed wheel copies in engine_packages when pip upgraded .venv
+        engine_dir = self._resolved_engine_dir()
+        if engine_dir.is_dir():
+            for pkg in targets:
+                mod_prefix = pkg.replace("-", "_")
+                for existing in engine_dir.glob(f"{mod_prefix}*"):
+                    if existing.is_dir():
+                        shutil.rmtree(existing, ignore_errors=True)
+
+        self._reload_engine_modules(tuple(targets))
         final_snapshots: list[EngineVersionInfo] = []
         updated_list: list[str] = []
         for before in initial:
@@ -491,6 +531,8 @@ class EngineUpdateService:
             _RETIRED_ENGINE_MODULES.extend(retired)
             if len(_RETIRED_ENGINE_MODULES) > 2048:
                 del _RETIRED_ENGINE_MODULES[:-2048]
+        if "yt_dlp" in prefixes:
+            ensure_urllib3_percent_re_safe(unwrap_all=True)
         importlib.invalidate_caches()
         for root in loaded_roots:
             try:
@@ -498,6 +540,7 @@ class EngineUpdateService:
             except Exception:
                 pass
         if "yt_dlp" in prefixes:
+            ensure_urllib3_percent_re_safe(unwrap_all=False)
             opts_mod = sys.modules.get("mediaforge.downloader.options")
             if opts_mod is not None:
                 try:
@@ -518,5 +561,6 @@ __all__ = [
     "EngineUpdateService",
     "EngineVersionInfo",
     "activate_hot_swapped_engines",
+    "ensure_urllib3_percent_re_safe",
     "is_newer_version",
 ]
