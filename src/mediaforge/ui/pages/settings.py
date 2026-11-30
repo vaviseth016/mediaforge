@@ -236,6 +236,22 @@ class SettingsPage(QWidget):
         self.concurrency = QSpinBox()
         self.concurrency.setRange(1, 8)
         self.concurrency.setToolTip("Recommended: 2 concurrent downloads for steady network throughput")
+        self.profile_item_limit = self._combo(
+            [
+                ("100 items (Fastest)", "100"),
+                ("300 items (Recommended)", "300"),
+                ("500 items", "500"),
+                ("1,000 items", "1000"),
+                ("2,000 items", "2000"),
+                ("All items (Unlimited)", "0"),
+            ]
+        )
+        self.profile_item_limit.setToolTip(
+            tr(
+                "Applies to YouTube channels/playlists, TikTok profiles/collections, Instagram tabs, and Facebook tabs. "
+                "Very high limits (1,000+ or Unlimited) may trigger platform rate limits."
+            )
+        )
         self.retries = QSpinBox()
         self.retries.setRange(0, 20)
         self.filename_template = QLineEdit()
@@ -277,6 +293,12 @@ class SettingsPage(QWidget):
             SettingsCard(tr("Preferred Resolution"), tr("Default resolution target when analyzing media"), self.default_quality, icon_name="video"),
             SettingsCard(tr("Default File Format"), tr("Container format for video and audio remuxing"), self.default_container, icon_name="file"),
             SettingsCard(tr("Concurrent Downloads"), tr("Simultaneous parallel queue download streams"), self.concurrency, icon_name="queue"),
+            SettingsCard(
+                tr("Profile & Playlist Item Limit"),
+                tr("Maximum items to load per YouTube, TikTok, Instagram, or Facebook profile or playlist"),
+                self.profile_item_limit,
+                icon_name="queue",
+            ),
             SettingsCard(tr("Automatic Retries"), tr("Reconnection retry attempts upon transient network failure"), self.retries, icon_name="refresh"),
             SettingsCard(
                 tr("Auto-Resume on Reconnect"),
@@ -519,6 +541,10 @@ class SettingsPage(QWidget):
         self._set_combo(self.default_quality, _value(settings, "default_quality", "best"))
         self._set_combo(self.default_container, _value(settings, "default_container", "source"))
         self.concurrency.setValue(int(_value(settings, "concurrent_downloads", 2)))
+        raw_limit = int(_value(settings, "profile_item_limit", 300))
+        if self.profile_item_limit.findData(str(raw_limit)) < 0 and raw_limit > 0:
+            self.profile_item_limit.addItem(f"{raw_limit:,} items", str(raw_limit))
+        self._set_combo(self.profile_item_limit, str(raw_limit))
         self.retries.setValue(int(_value(settings, "retries", 3)))
         self.filename_template.setText(str(_value(settings, "filename_template", "")))
         self._set_combo(self.overwrite, _value(settings, "overwrite_behavior", "rename"))
@@ -583,6 +609,11 @@ class SettingsPage(QWidget):
             "default_quality": self.default_quality.currentData(),
             "default_container": self.default_container.currentData(),
             "concurrent_downloads": self.concurrency.value(),
+            "profile_item_limit": (
+                int(self.profile_item_limit.currentData())
+                if self.profile_item_limit.currentData() not in (None, "")
+                else 300
+            ),
             "retries": self.retries.value(),
             "filename_template": self.filename_template.text().strip(),
             "overwrite_behavior": self.overwrite.currentData(),

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
+import time
 import urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -662,6 +663,45 @@ class _GalleryDlLoggerCompat:
         return getattr(self._wrapped, name)
 
 
+_DEFAULT_PROFILE_ITEM_LIMIT = 300
+_UNLIMITED_PROFILE_SAFETY_CAP = 10_000
+
+
+def _resolve_profile_item_limit(options: AnalysisOptions | None) -> int | None:
+    """Resolve effective item cap from AnalysisOptions, defaulting to 300."""
+    if options is None:
+        return _DEFAULT_PROFILE_ITEM_LIMIT
+    return options.max_playlist_entries
+
+
+def _facebook_scroll_budget(max_items: int | None) -> tuple[int, int]:
+    """Return (effective_max_items, max_scrolls) for Playwright Facebook infinite scroll."""
+    if max_items is None:
+        return _UNLIMITED_PROFILE_SAFETY_CAP, 400
+    capped = max(1, int(max_items))
+    return capped, max(45, min(400, (capped // 4) + 15))
+
+
+def _profile_progress_percent(count: int, max_entries: int | None) -> float:
+    """Compute smooth 20..92% analysis progress across 100, 300, 1000+, or unlimited scans."""
+    if max_entries is not None and max_entries > 0:
+        return min(92.0, 20.0 + (float(count) / float(max_entries)) * 72.0)
+    return min(92.0, 20.0 + min(float(count), 1000.0) * 0.072)
+
+
+def _cancellable_sleep(seconds: float, token: CancellationToken | None) -> None:
+    """Sleep in short intervals so cancellation interrupts pacing without hanging."""
+    remaining = float(seconds)
+    while remaining > 0:
+        if token is not None:
+            token.raise_if_cancelled()
+        slice_sec = min(0.2, remaining)
+        time.sleep(slice_sec)
+        remaining -= slice_sec
+    if token is not None:
+        token.raise_if_cancelled()
+
+
 def _extract_instagram_profile(
     url: str,
     username: str,
@@ -670,7 +710,7 @@ def _extract_instagram_profile(
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
     tab: str = "posts",
-    max_entries: int = 50,
+    max_entries: int | None = _DEFAULT_PROFILE_ITEM_LIMIT,
 ) -> MediaMetadata:
     """Extract items from a specific Instagram profile tab (posts, reels, stories, highlights, tagged)."""
     if token:
@@ -716,6 +756,7 @@ def _extract_instagram_profile(
     uploader_name = username
     profile_pic: str | None = None
     is_story_feed = normalized_tab in ("stories", "highlights")
+    effective_cap = max(1, max_entries) if max_entries is not None else _UNLIMITED_PROFILE_SAFETY_CAP
 
     _safe_emit(
         progress_callback,
@@ -873,13 +914,15 @@ def _extract_instagram_profile(
                             request_id=request_id or uuid4(),
                             stage=DownloadStage.ANALYZING,
                             message=f"Discovered {idx} {normalized_tab} item(s) from @{username}…",
-                            percent=min(90.0, 20.0 + float(idx)),
+                            percent=_profile_progress_percent(idx, max_entries),
                         ),
                         _log,
                     )
 
-                if len(entries) >= max_entries:
+                if len(entries) >= effective_cap:
                     break
+                if idx > 60 and idx % 12 == 0:
+                    _cancellable_sleep(0.8, token)
 
     except DownloadCancelled:
         raise
@@ -1138,7 +1181,7 @@ def _extract_facebook_profile_gallery(
     cookies: Any | None = None,
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
-    max_entries: int = 15,
+    max_entries: int | None = _DEFAULT_PROFILE_ITEM_LIMIT,
 ) -> MediaMetadata:
     """Extract Photos or Photo Albums from a Facebook profile via gallery-dl."""
     if token:
@@ -1172,6 +1215,7 @@ def _extract_facebook_profile_gallery(
     entries: list[MediaEntry] = []
     thumbnails: list[ThumbnailInfo] = []
     uploader_name = identifier
+    effective_cap = max(1, max_entries) if max_entries is not None else _UNLIMITED_PROFILE_SAFETY_CAP
 
     _safe_emit(
         progress_callback,
@@ -1244,11 +1288,11 @@ def _extract_facebook_profile_gallery(
                         request_id=request_id or uuid4(),
                         stage=DownloadStage.ANALYZING,
                         message=f"Discovered {idx} Facebook item(s) from {identifier}…",
-                        percent=min(90.0, 20.0 + float(idx * 4)),
+                        percent=_profile_progress_percent(idx, max_entries),
                     ),
                     _log,
                 )
-            if len(entries) >= max_entries:
+            if len(entries) >= effective_cap:
                 break
     except DownloadCancelled:
         raise
@@ -1365,8 +1409,8 @@ def _facebook_playwright_collect(
     token: CancellationToken | None = None,
     *,
     key_extractor: Callable[[dict[str, Any]], str | None] | None = None,
-    max_items: int = 300,
-    max_scrolls: int = 45,
+    max_items: int | None = _DEFAULT_PROFILE_ITEM_LIMIT,
+    max_scrolls: int | None = None,
     stagnant_limit: int = 3,
     on_progress: Callable[[int], None] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -1415,12 +1459,14 @@ def _facebook_playwright_collect(
             page.goto(feed_url, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(2500)
 
+            effective_max_items, computed_scrolls = _facebook_scroll_budget(max_items)
+            effective_scrolls = max_scrolls if max_scrolls is not None else computed_scrolls
             accumulated: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
             prev_count = 0
             stagnant_passes = 0
 
-            for scroll_idx in range(max_scrolls + 1):
+            for scroll_idx in range(effective_scrolls + 1):
                 if token:
                     token.raise_if_cancelled()
                 batch = page.evaluate(js_evaluator) or []
@@ -1440,14 +1486,14 @@ def _facebook_playwright_collect(
                     stagnant_passes = 0
                     if on_progress is not None:
                         on_progress(prev_count)
-                    if prev_count >= max_items:
+                    if prev_count >= effective_max_items:
                         break
                 else:
                     stagnant_passes += 1
                     if stagnant_passes >= stagnant_limit:
                         break
 
-                if scroll_idx < max_scrolls:
+                if scroll_idx < effective_scrolls:
                     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                     page.wait_for_timeout(1800 if stagnant_passes >= 1 else 1300)
 
@@ -1466,7 +1512,7 @@ def _extract_facebook_profile_photos_fast(
     cookies: CookieConfig | None = None,
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
-    max_entries: int = 300,
+    max_entries: int | None = _DEFAULT_PROFILE_ITEM_LIMIT,
 ) -> MediaMetadata | None:
     """Fast Playwright discovery for Facebook /photos grid using adaptive infinite scroll.
 
@@ -1506,7 +1552,7 @@ def _extract_facebook_profile_photos_fast(
                 request_id=req_id,
                 stage=DownloadStage.ANALYZING,
                 message=f"Discovered {count} Facebook photo(s) from {identifier}…",
-                percent=min(92.0, 25.0 + float(count) * 0.5),
+                percent=_profile_progress_percent(count, max_entries),
             ),
             _log,
         )
@@ -1537,6 +1583,7 @@ def _extract_facebook_profile_photos_fast(
     seen_ids: set[str] = set()
     entries: list[MediaEntry] = []
     thumbnails: list[ThumbnailInfo] = []
+    effective_cap = max(1, max_entries) if max_entries is not None else _UNLIMITED_PROFILE_SAFETY_CAP
 
     for item in raw_items:
         href = str(item.get("href") or "")
@@ -1571,7 +1618,7 @@ def _extract_facebook_profile_photos_fast(
                 media_type=MediaType.IMAGE,
             )
         )
-        if len(entries) >= max_entries:
+        if len(entries) >= effective_cap:
             break
 
     if not entries:
@@ -1603,7 +1650,7 @@ def _extract_facebook_profile_videos(
     cookies: CookieConfig | None = None,
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
-    max_entries: int = 300,
+    max_entries: int | None = _DEFAULT_PROFILE_ITEM_LIMIT,
 ) -> MediaMetadata:
     """Collect Reels or Videos from a Facebook profile using Playwright + cookies."""
     import re
@@ -1639,7 +1686,7 @@ def _extract_facebook_profile_videos(
                 request_id=req_id,
                 stage=DownloadStage.ANALYZING,
                 message=f"Discovered {count} Facebook {normalized_tab} item(s) from {identifier}…",
-                percent=min(92.0, 25.0 + float(count) * 0.5),
+                percent=_profile_progress_percent(count, max_entries),
             ),
             _log,
         )
@@ -1664,6 +1711,7 @@ def _extract_facebook_profile_videos(
 
     junk_text_re = re.compile(r"^(?:\d+(?:\.\d+)?[KMB]?|\d+:\d+(?::\d+)?|reel tile preview)$", re.I)
 
+    effective_cap = max(1, max_entries) if max_entries is not None else _UNLIMITED_PROFILE_SAFETY_CAP
     by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for item in raw_links:
@@ -1674,7 +1722,7 @@ def _extract_facebook_profile_videos(
         vid = match.group(1)
         is_reel = "/reel/" in href or normalized_tab == "reels"
         if vid not in by_id:
-            if len(order) >= max_entries:
+            if len(order) >= effective_cap:
                 continue
             order.append(vid)
             canonical_url = (
@@ -1816,6 +1864,8 @@ class GalleryDlAnalyzer:
         if options and hasattr(options, "cookies"):
             _apply_gallery_dl_cookies(options.cookies)
 
+        profile_limit = _resolve_profile_item_limit(options)
+
         # Check if URL points to an Instagram profile root (returns 4 tabs) or specific tab
         ig_user, ig_tab = _parse_instagram_profile_tab(url)
         if ig_user and ig_tab is None:
@@ -1829,6 +1879,7 @@ class GalleryDlAnalyzer:
                 cookies=getattr(options, "cookies", None) if options else None,
                 progress_callback=progress_callback,
                 request_id=request_id,
+                max_entries=profile_limit,
             )
 
         # Check if URL points to a Facebook profile root (returns 4 tabs) or specific tab
@@ -1846,6 +1897,7 @@ class GalleryDlAnalyzer:
                     cookies=tab_cookies,
                     progress_callback=progress_callback,
                     request_id=request_id,
+                    max_entries=profile_limit,
                 )
                 if fast_photos is not None:
                     return fast_photos
@@ -1865,6 +1917,7 @@ class GalleryDlAnalyzer:
                 cookies=tab_cookies,
                 progress_callback=progress_callback,
                 request_id=request_id,
+                max_entries=profile_limit,
             )
         if fb_id and fb_tab == "photos_albums":
             return _extract_facebook_profile_gallery(
@@ -1876,6 +1929,7 @@ class GalleryDlAnalyzer:
                 cookies=getattr(options, "cookies", None) if options else None,
                 progress_callback=progress_callback,
                 request_id=request_id,
+                max_entries=profile_limit,
             )
         if fb_id and fb_tab in ("reels", "videos"):
             return _extract_facebook_profile_videos(
@@ -1887,6 +1941,7 @@ class GalleryDlAnalyzer:
                 cookies=getattr(options, "cookies", None) if options else None,
                 progress_callback=progress_callback,
                 request_id=request_id,
+                max_entries=profile_limit,
             )
 
         extr = gd_extractor.find(url)

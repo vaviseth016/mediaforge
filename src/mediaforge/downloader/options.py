@@ -67,6 +67,7 @@ class YtdlpOptionBuilder:
         result.update(settings.cookies.as_yt_dlp_options())
         if url:
             apply_site_headers(result, str(url))
+            _apply_analysis_pacing(result, str(url), settings.max_playlist_entries)
         return result
 
     @staticmethod
@@ -137,7 +138,7 @@ class YtdlpOptionBuilder:
         if options.ffmpeg_location is not None:
             result["ffmpeg_location"] = str(options.ffmpeg_location.resolve(strict=False))
         if options.playlist_items:
-            result["playlist_items"] = ",".join(str(item) for item in options.playlist_items)
+            result["playlist_items"] = _format_playlist_items(options.playlist_items)
         if options.rate_limit_bytes_per_second is not None:
             result["ratelimit"] = options.rate_limit_bytes_per_second
         is_single_stream_cdn = is_tokenized_or_direct_media_url(str(request.url))
@@ -376,6 +377,78 @@ def _resolved_directory(path: Path) -> Path:
     if candidate.exists() and not candidate.is_dir():
         raise NotADirectoryError(candidate)
     return candidate
+
+
+def _format_playlist_items(items: tuple[int, ...]) -> str:
+    """Compact consecutive ascending runs of >= 3 indices into yt-dlp range syntax."""
+
+    if not items:
+        return ""
+    tokens: list[str] = []
+    run_start = items[0]
+    run_end = items[0]
+
+    def _flush(start: int, end: int) -> None:
+        if end - start >= 2:
+            tokens.append(f"{start}-{end}")
+        elif end > start:
+            tokens.append(str(start))
+            tokens.append(str(end))
+        else:
+            tokens.append(str(start))
+
+    for item in items[1:]:
+        if item == run_end + 1:
+            run_end = item
+            continue
+        _flush(run_start, run_end)
+        run_start = run_end = item
+    _flush(run_start, run_end)
+    return ",".join(tokens)
+
+
+def _apply_analysis_pacing(
+    result: dict[str, Any],
+    url: str,
+    max_entries: int | None,
+) -> None:
+    """Add polite request pacing when analyzing large TikTok or YouTube feeds."""
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return
+    hostname = (parts.hostname or "").casefold()
+    path_lower = (parts.path or "").casefold()
+    query_lower = (parts.query or "").casefold()
+
+    if hostname == "tiktok.com" or hostname.endswith(".tiktok.com"):
+        is_single = any(seg in path_lower for seg in ("/video/", "/photo/", "/t/"))
+        if (
+            hostname not in {"vt.tiktok.com", "vm.tiktok.com"}
+            and not is_single
+            and "/@" in path_lower
+            and (max_entries is None or max_entries > 300)
+        ):
+            result["sleep_interval_requests"] = 0.75
+        return
+
+    if hostname == "youtube.com" or hostname.endswith(".youtube.com") or hostname == "youtu.be":
+        is_feed = "list=" in query_lower or any(
+            marker in path_lower
+            for marker in (
+                "/playlist",
+                "/videos",
+                "/shorts",
+                "/streams",
+                "/@",
+                "/channel/",
+                "/c/",
+                "/user/",
+            )
+        )
+        if is_feed and (max_entries is None or max_entries > 500):
+            result["sleep_interval_requests"] = 0.4
 
 
 def _postprocessors(options: DownloadOptions) -> list[dict[str, Any]]:

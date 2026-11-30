@@ -1168,6 +1168,10 @@ class ApplicationController(QObject):
                 self._analyze_url(urls[0])
                 self.window.set_status("Analyzing Facebook profile…")
                 return
+            if _is_tiktok_profile_url(urls[0]):
+                self._analyze_url(urls[0])
+                self.window.set_status("Analyzing TikTok profile…")
+                return
         self._queue_urls(urls)
 
     @Slot()
@@ -1489,7 +1493,10 @@ class ApplicationController(QObject):
             self.window.home_page.show_error(details.message, details.technical_details or "")
 
     def _analysis_options(self, url: str | None = None) -> AnalysisOptions:
+        raw_limit = int(getattr(self.settings, "profile_item_limit", 300))
+        max_entries = raw_limit if raw_limit > 0 else None
         return AnalysisOptions(
+            max_playlist_entries=max_entries,
             socket_timeout_seconds=self.settings.network_timeout_seconds,
             retries=self.settings.retries,
             proxy_url=self.settings.proxy_url,
@@ -2957,6 +2964,28 @@ def _is_bare_youtube_profile_url(url: str) -> bool:
     if len(segments) == 1:
         return segments[0].startswith("@")
     return len(segments) == 2 and segments[0].casefold() in {"channel", "c", "user"}
+
+
+def _is_tiktok_profile_url(url: str) -> bool:
+    """Identify TikTok user profiles and collections that should be analyzed before queuing."""
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    hostname = (parts.hostname or "").casefold()
+    if hostname in {"vt.tiktok.com", "vm.tiktok.com"}:
+        return False
+    if not (hostname == "tiktok.com" or hostname.endswith(".tiktok.com")):
+        return False
+    segments = tuple(segment for segment in parts.path.split("/") if segment)
+    if len(segments) == 1:
+        return segments[0].startswith("@")
+    return (
+        len(segments) >= 2
+        and segments[0].startswith("@")
+        and segments[1].casefold() in {"collection", "playlist"}
+    )
 
 
 def _combine_profile_tabs(

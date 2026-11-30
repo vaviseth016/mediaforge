@@ -86,6 +86,7 @@ class Settings:
     default_quality: str = "best"
     default_container: str = "source"
     concurrent_downloads: int = 2
+    profile_item_limit: int = 300
     retries: int = 3
     retry_delay_seconds: float = 2.0
     rate_limit: str | None = None
@@ -173,6 +174,7 @@ class Settings:
         _require_nonempty("default_quality", self.default_quality)
         _require_choice("default_container", self.default_container, _CONTAINERS)
         _require_int_range("concurrent_downloads", self.concurrent_downloads, 1, 16)
+        _require_int_range("profile_item_limit", self.profile_item_limit, 0, 100_000)
         _require_int_range("retries", self.retries, 0, 20)
         _require_number_range("retry_delay_seconds", self.retry_delay_seconds, 0.0, 300.0)
         _require_nonempty("filename_template", self.filename_template)

@@ -1882,3 +1882,173 @@ def test_p2_facebook_netscape_cookie_loader_for_playwright(
     reels_meta = gdl._extract_facebook_profile_videos("https://www.facebook.com/sievmey1212/reels/", "sievmey1212", tab="reels")
     assert len(reels_meta.entries) == 80
     assert reels_meta.uploader == "Siev Mey"
+
+
+def test_p2_profile_item_limit_and_cross_platform_pacing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify configurable profile_item_limit & pacing across YouTube, TikTok, Instagram, and Facebook."""
+    import inspect
+    from gallery_dl import extractor as gd_extractor
+    from gallery_dl.job import Message
+    from mediaforge.core.config import Settings
+    from mediaforge.core.errors import SettingsError
+    from mediaforge.downloader import gallery_dl_backend as gdl
+    from mediaforge.downloader.models import AnalysisOptions, DownloadOptions, DownloadRequest
+    from mediaforge.downloader.options import YtdlpOptionBuilder
+    from mediaforge.ui.controller import _is_tiktok_profile_url
+
+    # 1. Settings validation & legacy persistence fallback
+    default_settings = Settings()
+    assert default_settings.profile_item_limit == 300
+    assert Settings(profile_item_limit=0).profile_item_limit == 0
+    assert Settings(profile_item_limit=1000).profile_item_limit == 1000
+    assert Settings.from_dict({}).profile_item_limit == 300
+    rt = Settings.from_dict(Settings(profile_item_limit=0).to_dict())
+    assert rt.profile_item_limit == 0
+    with pytest.raises(SettingsError):
+        Settings(profile_item_limit=-1)
+    with pytest.raises(SettingsError):
+        Settings(profile_item_limit=100_001)
+
+    # 2. YouTube & TikTok analysis limits and polite pacing (>300 TikTok, >500 YouTube feeds only)
+    yt_feed_300 = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=300),
+        url="https://www.youtube.com/@creator/videos",
+    )
+    assert yt_feed_300["playlistend"] == 300
+    assert "sleep_interval_requests" not in yt_feed_300
+
+    tt_profile_300 = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=300),
+        url="https://www.tiktok.com/@creator",
+    )
+    assert tt_profile_300["playlistend"] == 300
+    assert "sleep_interval_requests" not in tt_profile_300
+
+    tt_profile_1000 = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=1000),
+        url="https://www.tiktok.com/@creator",
+    )
+    assert tt_profile_1000["playlistend"] == 1000
+    assert tt_profile_1000["sleep_interval_requests"] == 0.75
+
+    yt_playlist_1000 = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=1000),
+        url="https://www.youtube.com/playlist?list=PL123456",
+    )
+    assert yt_playlist_1000["playlistend"] == 1000
+    assert yt_playlist_1000["sleep_interval_requests"] == 0.4
+
+    yt_single_1000 = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=1000),
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    )
+    assert "sleep_interval_requests" not in yt_single_1000
+
+    tt_single_1000 = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=1000),
+        url="https://www.tiktok.com/@creator/video/7400000000000",
+    )
+    assert "sleep_interval_requests" not in tt_single_1000
+
+    yt_feed_unlim = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=None),
+        url="https://www.youtube.com/@creator/videos",
+    )
+    assert "playlistend" not in yt_feed_unlim
+    assert yt_feed_unlim["sleep_interval_requests"] == 0.4
+
+    tt_profile_unlim = YtdlpOptionBuilder.for_analysis(
+        AnalysisOptions(max_playlist_entries=None),
+        url="https://www.tiktok.com/@creator",
+    )
+    assert "playlistend" not in tt_profile_unlim
+    assert tt_profile_unlim["sleep_interval_requests"] == 0.75
+
+    # 3. Compact playlist_items range serialization for 1,000+ selections
+    req_1000 = DownloadRequest(
+        "https://www.youtube.com/playlist?list=PL123",
+        DownloadOptions(output_directory=tmp_path, playlist_items=tuple(range(1, 1001))),
+    )
+    assert YtdlpOptionBuilder.for_download(req_1000)["playlist_items"] == "1-1000"
+
+    req_mixed = DownloadRequest(
+        "https://www.youtube.com/playlist?list=PL123",
+        DownloadOptions(output_directory=tmp_path, playlist_items=(1, 2, 3, 5, 7, 8, 9)),
+    )
+    assert YtdlpOptionBuilder.for_download(req_mixed)["playlist_items"] == "1-3,5,7-9"
+
+    # 4. TikTok profile URL helper matches profiles/collections and rejects videos/photos/short links
+    assert _is_tiktok_profile_url("https://www.tiktok.com/@creator") is True
+    assert _is_tiktok_profile_url("https://www.tiktok.com/@creator/") is True
+    assert _is_tiktok_profile_url("https://www.tiktok.com/@creator/collection/Favs-123") is True
+    assert _is_tiktok_profile_url("https://www.tiktok.com/@creator/video/7400000") is False
+    assert _is_tiktok_profile_url("https://www.tiktok.com/@creator/photo/7400000") is False
+    assert _is_tiktok_profile_url("https://vt.tiktok.com/ZSabc123/") is False
+
+    # 5. Facebook scroll budget & Instagram default 300 + pacing above 60 items
+    assert gdl._resolve_profile_item_limit(None) == 300
+    assert gdl._resolve_profile_item_limit(AnalysisOptions(max_playlist_entries=1000)) == 1000
+    assert gdl._resolve_profile_item_limit(AnalysisOptions(max_playlist_entries=None)) is None
+    assert gdl._facebook_scroll_budget(100) == (100, 45)
+    assert gdl._facebook_scroll_budget(300) == (300, 90)
+    assert gdl._facebook_scroll_budget(1000) == (1000, 265)
+    assert gdl._facebook_scroll_budget(None) == (10_000, 400)
+
+    assert inspect.signature(gdl._extract_instagram_profile).parameters["max_entries"].default == 300
+
+    class _FakeIgExtractor:
+        log = None
+
+        def __init__(self, items: list[tuple[int, str, dict[str, object]]]) -> None:
+            self._items = items
+
+        def initialize(self) -> None:
+            return None
+
+        def items(self):
+            return iter(self._items)
+
+    ig_items_75 = [
+        (
+            Message.Url,
+            f"https://scontent.cdninstagram.com/p_{i}.jpg",
+            {"post_shortcode": f"CODE{i}", "type": "image", "user": {"username": "creator"}},
+        )
+        for i in range(1, 76)
+    ]
+    monkeypatch.setattr(gd_extractor, "find", lambda _u: _FakeIgExtractor(ig_items_75))
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(gdl, "_cancellable_sleep", lambda sec, _tok=None: sleep_calls.append(sec))
+
+    ig_meta = gdl._extract_instagram_profile(
+        "https://www.instagram.com/creator/posts/",
+        "creator",
+        tab="posts",
+    )
+    assert len(ig_meta.entries) == 75
+    assert sleep_calls == [0.8]
+
+    sleep_calls.clear()
+    ig_meta_unlim = gdl._extract_instagram_profile(
+        "https://www.instagram.com/creator/posts/",
+        "creator",
+        tab="posts",
+        max_entries=None,
+    )
+    assert len(ig_meta_unlim.entries) == 75
+    assert sleep_calls == [0.8]
+
+
+@pytest.mark.ui
+def test_p2_settings_page_profile_item_limit_roundtrip(qt_app: object) -> None:
+    """Verify SettingsPage loads and persists preset, Unlimited (0), and custom profile_item_limit."""
+    del qt_app
+    from mediaforge.core.config import Settings
+    from mediaforge.ui.pages.settings import SettingsPage
+
+    page = SettingsPage()
+    for expected in (100, 300, 1000, 0, 750):
+        page.load_settings(Settings(profile_item_limit=expected).to_dict())
+        assert page.values()["profile_item_limit"] == expected
