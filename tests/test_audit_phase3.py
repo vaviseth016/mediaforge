@@ -1849,8 +1849,12 @@ def test_p2_facebook_profile_tabs_and_routing() -> None:
     assert ctrl._profile_tabs(combined) == ()
 
 
-def test_p2_facebook_netscape_cookie_loader_for_playwright(tmp_path: Path) -> None:
-    """Verify _load_netscape_cookies_for_playwright uses CookieMode.NETSCAPE_FILE."""
+def test_p2_facebook_netscape_cookie_loader_for_playwright(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _load_netscape_cookies_for_playwright and high-cap FB infinite scroll collection."""
+    import inspect
+    from mediaforge.downloader import gallery_dl_backend as gdl
     from mediaforge.downloader.cookies import CookieConfig
     from mediaforge.downloader.gallery_dl_backend import _load_netscape_cookies_for_playwright
 
@@ -1865,3 +1869,16 @@ def test_p2_facebook_netscape_cookie_loader_for_playwright(tmp_path: Path) -> No
     assert loaded == [
         {"name": "c_user", "value": "12345", "domain": ".facebook.com", "path": "/", "secure": True}
     ]
+
+    assert inspect.signature(gdl._extract_facebook_profile_photos_fast).parameters["max_entries"].default >= 200
+    assert inspect.signature(gdl._extract_facebook_profile_videos).parameters["max_entries"].default >= 200
+    assert gdl._clean_facebook_owner_title("(1) សៀវ មុី | Facebook", "sievmey1212") == "សៀវ មុី"
+
+    synthetic_reels = [
+        {"href": f"https://www.facebook.com/reel/{100000 + i}/", "aria": "Reel tile preview", "text": "5.1K", "img": ""}
+        for i in range(80)
+    ]
+    monkeypatch.setattr(gdl, "_facebook_playwright_collect", lambda *_a, **_kw: ("(3) Siev Mey | Facebook", synthetic_reels))
+    reels_meta = gdl._extract_facebook_profile_videos("https://www.facebook.com/sievmey1212/reels/", "sievmey1212", tab="reels")
+    assert len(reels_meta.entries) == 80
+    assert reels_meta.uploader == "Siev Mey"

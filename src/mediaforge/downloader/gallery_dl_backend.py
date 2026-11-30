@@ -14,6 +14,7 @@ This module wraps the ``gallery_dl`` Python library to provide:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import logging
 import urllib.request
 from datetime import date, datetime, timezone
@@ -1348,15 +1349,33 @@ def _parse_clock_duration(text: str) -> int | None:
     return nums[0] * 3600 + nums[1] * 60 + nums[2]
 
 
+def _clean_facebook_owner_title(page_title: str, fallback: str) -> str:
+    """Strip notification badges like ``(1) `` and trailing ``| Facebook`` from page title."""
+    import re
+
+    cleaned = re.sub(r"^\(\d+\)\s*", "", str(page_title or "").strip())
+    cleaned = re.sub(r"\s*\|\s*Facebook.*$", "", cleaned, flags=re.I).strip()
+    return cleaned or fallback
+
+
 def _facebook_playwright_collect(
     feed_url: str,
     cookies: CookieConfig | None,
     js_evaluator: str,
     token: CancellationToken | None = None,
     *,
-    scroll_passes: int = 3,
+    key_extractor: Callable[[dict[str, Any]], str | None] | None = None,
+    max_items: int = 300,
+    max_scrolls: int = 45,
+    stagnant_limit: int = 3,
+    on_progress: Callable[[int], None] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Open *feed_url* in headless Playwright with Facebook cookies, scroll, and evaluate *js_evaluator*."""
+    """Open *feed_url* in headless Playwright with Facebook cookies and adaptively scroll.
+
+    Collects items incrementally on every scroll pass (surviving DOM virtualization)
+    until ``max_items`` unique items are found or ``stagnant_limit`` consecutive scrolls
+    yield no new items.
+    """
     from playwright.sync_api import sync_playwright
     from .site_headers import CHROME_USER_AGENT
 
@@ -1386,16 +1405,54 @@ def _facebook_playwright_collect(
             if pw_cookies:
                 context.add_cookies(pw_cookies)
             page = context.new_page()
+            try:
+                page.route(
+                    "**/*.{mp4,m4v,webm,woff,woff2,ttf,otf}",
+                    lambda route: route.abort(),
+                )
+            except Exception:
+                pass
             page.goto(feed_url, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(2500)
-            for _ in range(scroll_passes):
+
+            accumulated: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            prev_count = 0
+            stagnant_passes = 0
+
+            for scroll_idx in range(max_scrolls + 1):
                 if token:
                     token.raise_if_cancelled()
-                page.evaluate("window.scrollBy(0, 1600)")
-                page.wait_for_timeout(1100)
+                batch = page.evaluate(js_evaluator) or []
+                for item in batch:
+                    accumulated.append(item)
+                    key = (
+                        key_extractor(item)
+                        if key_extractor is not None
+                        else str(item.get("href") or "")
+                    )
+                    if key:
+                        seen_keys.add(key)
+
+                cur_count = len(seen_keys)
+                if cur_count > prev_count:
+                    prev_count = cur_count
+                    stagnant_passes = 0
+                    if on_progress is not None:
+                        on_progress(prev_count)
+                    if prev_count >= max_items:
+                        break
+                else:
+                    stagnant_passes += 1
+                    if stagnant_passes >= stagnant_limit:
+                        break
+
+                if scroll_idx < max_scrolls:
+                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    page.wait_for_timeout(1800 if stagnant_passes >= 1 else 1300)
+
             page_title = str(page.title() or "").strip()
-            raw_items = page.evaluate(js_evaluator) or []
-            return page_title, raw_items
+            return page_title, accumulated
         finally:
             browser.close()
 
@@ -1409,9 +1466,9 @@ def _extract_facebook_profile_photos_fast(
     cookies: CookieConfig | None = None,
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
-    max_entries: int = 50,
+    max_entries: int = 300,
 ) -> MediaMetadata | None:
-    """Fast Playwright discovery for Facebook /photos grid (~12s for up to 50 photos).
+    """Fast Playwright discovery for Facebook /photos grid using adaptive infinite scroll.
 
     Each item points to ``https://www.facebook.com/photo/?fbid=<id>`` so downloading
     fetches full original resolution via gallery-dl's ``FacebookPhotoExtractor``.
@@ -1424,16 +1481,35 @@ def _extract_facebook_profile_photos_fast(
         token.raise_if_cancelled()
 
     feed_url = _facebook_tab_url(identifier, "photos", is_numeric_id=is_numeric_id)
+    req_id = request_id or uuid4()
     _safe_emit(
         progress_callback,
         ProgressEvent(
-            request_id=request_id or uuid4(),
+            request_id=req_id,
             stage=DownloadStage.ANALYZING,
             message=f"Loading Facebook photos from {identifier}…",
-            percent=25.0,
+            percent=20.0,
         ),
         _log,
     )
+
+    fbid_re = re.compile(r"(?:fbid=|/photos/(?:[^/]+/)?)(\d+)")
+
+    def _photo_key(item: dict[str, Any]) -> str | None:
+        m = fbid_re.search(str(item.get("href") or ""))
+        return m.group(1) if m else None
+
+    def _report_photo_progress(count: int) -> None:
+        _safe_emit(
+            progress_callback,
+            ProgressEvent(
+                request_id=req_id,
+                stage=DownloadStage.ANALYZING,
+                message=f"Discovered {count} Facebook photo(s) from {identifier}…",
+                percent=min(92.0, 25.0 + float(count) * 0.5),
+            ),
+            _log,
+        )
 
     page_title, raw_items = _facebook_playwright_collect(
         feed_url,
@@ -1447,14 +1523,15 @@ def _extract_facebook_profile_photos_fast(
             };
         }).filter(x => x.src && /fbid=|\\/photos\\//.test(x.href))""",
         token=token,
-        scroll_passes=3,
+        key_extractor=_photo_key,
+        max_items=max_entries,
+        on_progress=_report_photo_progress,
     )
 
     if token:
         token.raise_if_cancelled()
 
-    fbid_re = re.compile(r"(?:fbid=|/photos/(?:[^/]+/)?)(\d+)")
-    clean_owner = re.sub(r"\s*\|\s*Facebook.*$", "", page_title, flags=re.I).strip() or identifier
+    clean_owner = _clean_facebook_owner_title(page_title, identifier)
     auto_alt_re = re.compile(r"^(?:May be an image|No photo description|Photo by )", re.I)
 
     seen_ids: set[str] = set()
@@ -1526,7 +1603,7 @@ def _extract_facebook_profile_videos(
     cookies: CookieConfig | None = None,
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
-    max_entries: int = 50,
+    max_entries: int = 300,
 ) -> MediaMetadata:
     """Collect Reels or Videos from a Facebook profile using Playwright + cookies."""
     import re
@@ -1536,17 +1613,36 @@ def _extract_facebook_profile_videos(
 
     normalized_tab = "reels" if tab == "reels" else "videos"
     feed_url = _facebook_tab_url(identifier, normalized_tab, is_numeric_id=is_numeric_id)
+    req_id = request_id or uuid4()
 
     _safe_emit(
         progress_callback,
         ProgressEvent(
-            request_id=request_id or uuid4(),
+            request_id=req_id,
             stage=DownloadStage.ANALYZING,
             message=f"Loading Facebook {normalized_tab} via Playwright…",
-            percent=25.0,
+            percent=20.0,
         ),
         _log,
     )
+
+    vid_re = re.compile(r"(?:/reel/|/videos/|/watch/\?v=)(\d+)")
+
+    def _video_key(item: dict[str, Any]) -> str | None:
+        m = vid_re.search(str(item.get("href") or ""))
+        return m.group(1) if m else None
+
+    def _report_video_progress(count: int) -> None:
+        _safe_emit(
+            progress_callback,
+            ProgressEvent(
+                request_id=req_id,
+                stage=DownloadStage.ANALYZING,
+                message=f"Discovered {count} Facebook {normalized_tab} item(s) from {identifier}…",
+                percent=min(92.0, 25.0 + float(count) * 0.5),
+            ),
+            _log,
+        )
 
     page_title, raw_links = _facebook_playwright_collect(
         feed_url,
@@ -1558,13 +1654,14 @@ def _extract_facebook_profile_videos(
             img: (a.querySelector('img') && a.querySelector('img').src) || ''
         })).filter(x => /\\/reel\\/\\d+|\\/videos\\/\\d+|\\/watch\\/\\?v=\\d+/.test(x.href))""",
         token=token,
-        scroll_passes=3,
+        key_extractor=_video_key,
+        max_items=max_entries,
+        on_progress=_report_video_progress,
     )
 
     if token:
         token.raise_if_cancelled()
 
-    vid_re = re.compile(r"(?:/reel/|/videos/|/watch/\?v=)(\d+)")
     junk_text_re = re.compile(r"^(?:\d+(?:\.\d+)?[KMB]?|\d+:\d+(?::\d+)?|reel tile preview)$", re.I)
 
     by_id: dict[str, dict[str, Any]] = {}
@@ -1649,7 +1746,7 @@ def _extract_facebook_profile_videos(
             suggestion="This tab may be empty, private, or require Facebook login cookies in Settings → Network.",
         )
 
-    clean_owner = re.sub(r"\s*\|\s*Facebook.*$", "", page_title, flags=re.I).strip() or identifier
+    clean_owner = _clean_facebook_owner_title(page_title, identifier)
     return MediaMetadata(
         media_id=f"facebook_{normalized_tab}_{identifier}",
         source_url=url,
