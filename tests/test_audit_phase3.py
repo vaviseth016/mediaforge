@@ -1452,3 +1452,57 @@ def test_p2_hot_swap_reload_keeps_retired_globals_and_repatches_aria2(
         assert _FakeAria2B._call_process.__name__ == "_hooked_call_process"
     finally:
         engine._reset_aria2_hook()
+
+
+def test_p2_about_page_fluent_pro_developer_and_clean_components(tmp_path: Path) -> None:
+    """Verify Fluent Pro AboutPage displays BongSeth branding and clean component badges."""
+    from PySide6.QtWidgets import QApplication
+    import mediaforge
+    from mediaforge.ui.pages.explore import AboutPage, _format_component_version
+
+    assert _format_component_version(
+        "ffmpeg version 9.0.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers"
+    ) == "v9.0.1"
+    assert _format_component_version("aria2 version 1.37.0") == "v1.37.0"
+    assert _format_component_version("2026.10.26") == "v2026.10.26"
+    assert _format_component_version("v24.20.0") == "v24.20.0"
+
+    assert mediaforge.APP_DEVELOPER == "BongSeth"
+    assert "Developed in Cambodia" in mediaforge.APP_DEVELOPER_ORIGIN
+
+    _app = QApplication.instance() or QApplication([])
+    icon_file = tmp_path / "missing.png"
+    page = AboutPage(icon_file)
+    try:
+        assert "BongSeth" in page.developer_hero_label.text()
+        assert "Developed in Cambodia" in page.developer_hero_label.text()
+        assert "BongSeth" in page.developer_value_label.text()
+        assert "Developed in Cambodia" in page.origin_value_label.text()
+        assert page.check_app_update_btn.property("role") == "primary"
+
+        page.set_tools(
+            {
+                "yt-dlp": {"available": True, "version": "2026.10.26", "path": "D:\\venv\\yt-dlp.exe"},
+                "gallery-dl": {"available": True, "version": "1.32.20", "path": "D:\\venv\\gallery-dl.exe"},
+                "ffmpeg": {
+                    "available": True,
+                    "version": "ffmpeg version 9.0.1-full_build-www.gyan.dev Copyright (c) 2000-2026",
+                    "path": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
+                },
+                "ffprobe": {
+                    "available": True,
+                    "version": "ffprobe version 9.0.1-full_build",
+                    "path": "C:\\Program Files\\ffmpeg\\bin\\ffprobe.exe",
+                },
+                "aria2c": {"available": True, "version": "aria2 version 1.37.0", "path": "C:\\aria2c.exe"},
+                "playwright": {"available": True, "version": "1.63.0", "path": "D:\\venv\\pythonw.exe"},
+                "node": {"available": True, "version": "v24.20.0", "path": "C:\\Program Files\\nodejs\\node.exe"},
+            }
+        )
+        assert page.tool_labels["ffmpeg"].text() == "v9.0.1"
+        assert page.tool_labels["aria2c"].text() == "v1.37.0"
+        assert page.tool_labels["yt-dlp"].text() == "v2026.10.26"
+        assert "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe" in page.tool_labels["ffmpeg"].toolTip()
+        assert page.components_summary_badge.text() == "7 / 7 Ready"
+    finally:
+        page.deleteLater()
