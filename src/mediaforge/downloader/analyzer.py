@@ -46,7 +46,6 @@ from .content_types import probe_url_content_type
 from .unwrapper import is_candidate_webpage_for_unwrapping, unwrap_embedded_media
 from .gallery_dl_backend import (
     GalleryDlAnalyzer,
-    has_gallery_dl_extractor,
     is_gallery_dl_candidate,
     is_tiktok_short_url,
     resolve_tiktok_short_url,
@@ -270,10 +269,8 @@ class YtdlpAnalyzer:
             return metadata
 
         original_kisskh_url: str | None = None
-        kisskh_slug: str | None = None
         if is_kisskh_url(source_url):
             domain, drama_id, episode_id, slug, ep_num = parse_kisskh_url(source_url)
-            kisskh_slug = slug
             if drama_id and not episode_id:
                 _safe_emit(
                     progress_callback,

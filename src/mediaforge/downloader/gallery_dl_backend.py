@@ -1051,6 +1051,7 @@ class GalleryDlDownloadEngine:
                 progress_callback=progress_callback,
                 request_id=request.request_id,
                 cookies=request.options.cookies,
+                display_title=request.display_title,
             )
             token.raise_if_cancelled()
 
@@ -1127,6 +1128,7 @@ class GalleryDlDownloadEngine:
         progress_callback: ProgressCallback | None,
         request_id: UUID,
         cookies: CookieConfig | None = None,
+        display_title: str | None = None,
     ) -> list[Path]:
         """Execute gallery-dl download and collect output file paths."""
         from gallery_dl import config as gd_config  # type: ignore[import-untyped]
@@ -1146,8 +1148,9 @@ class GalleryDlDownloadEngine:
         if cookies is not None:
             _apply_gallery_dl_cookies(cookies)
 
-        # Collect downloaded file paths via a custom hook.
+        # Collect downloaded file paths + per-item metadata via a custom hook.
         downloaded: list[Path] = []
+        downloaded_records: list[tuple[Path, dict[str, Any]]] = []
         total_found = 0
 
         # Direct CDN media fast-path (e.g. an individual video/photo/audio slide selected
@@ -1164,7 +1167,9 @@ class GalleryDlDownloadEngine:
                 ), self._logger)
                 _download_direct_image(url, dest_file, token)
                 if dest_file.exists():
-                    return [dest_file]
+                    return _rename_gallery_outputs(
+                        [(dest_file, {})], output_dir, display_title
+                    )
             except DownloadCancelled:
                 raise
             except Exception as cdn_err:
@@ -1188,8 +1193,11 @@ class GalleryDlDownloadEngine:
                     _download_direct_image(i_url, dest_file, token)
                     if dest_file.exists():
                         downloaded.append(dest_file)
+                        downloaded_records.append((dest_file, dict(meta)))
                 if downloaded:
-                    return downloaded
+                    return _rename_gallery_outputs(
+                        downloaded_records, output_dir, display_title
+                    )
             except Exception as fb_err:
                 self._logger.debug("Facebook direct download failed: %s", fb_err)
 
@@ -1207,11 +1215,12 @@ class GalleryDlDownloadEngine:
                 ), self._logger)
                 super(_TrackedDownloadJob, inner_self).handle_url(dl_url, kwdict)
 
-                # After download, collect the file path.
+                # After download, collect the file path and metadata for clean naming.
                 if inner_self.pathfmt and inner_self.pathfmt.path:
                     fpath = Path(inner_self.pathfmt.path)
                     if fpath.exists():
                         downloaded.append(fpath)
+                        downloaded_records.append((fpath, dict(kwdict) if isinstance(kwdict, dict) else {}))
 
             def handle_directory(inner_self, kwdict: dict[str, Any]) -> None:
                 token.raise_if_cancelled()
@@ -1343,7 +1352,144 @@ class GalleryDlDownloadEngine:
                 retryable=False,
             )
 
-        return downloaded
+        if downloaded_records:
+            return _rename_gallery_outputs(downloaded_records, output_dir, display_title)
+        return _rename_gallery_outputs(
+            [(p, {}) for p in downloaded], output_dir, display_title
+        )
+
+
+# ---------------------------------------------------------------------------
+# Clean human-readable renaming for gallery-dl outputs
+# ---------------------------------------------------------------------------
+
+_GENERIC_DISPLAY_TITLE_RE = (
+    "download",
+    "video",
+    "untitled",
+    "playlist",
+    "master",
+    "index",
+    "stream",
+    "manifest",
+    "third-party download services",
+)
+
+
+def _is_meaningful_display_title(title: str | None) -> bool:
+    """Return True if *title* is a real user/page title rather than a generic placeholder or URL."""
+    if not title:
+        return False
+    cleaned = title.strip()
+    if len(cleaned) < 2:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith(("http://", "https://")):
+        return False
+    if lower in _GENERIC_DISPLAY_TITLE_RE:
+        return False
+    if lower.startswith("post ") and len(cleaned.split()) == 2:
+        return False
+    return True
+
+
+def _strip_media_ext_suffix(stem: str) -> str:
+    lower = stem.lower()
+    for ext in _DIRECT_MEDIA_EXTENSIONS:
+        if lower.endswith(ext) and len(stem) > len(ext):
+            return stem[: -len(ext)].rstrip(" .")
+    return stem
+
+
+def _derive_gallery_item_stem(meta: dict[str, Any], display_title: str | None) -> str | None:
+    """Choose a clean human-readable filename stem from display_title or gallery-dl metadata."""
+    from .paths import sanitize_filename
+
+    if _is_meaningful_display_title(display_title):
+        raw_stem = _strip_media_ext_suffix(str(display_title).strip())
+        # Strip leading "[Video] " / "[Photo] " / "[Audio] " badge if queued from CollectionPage
+        for prefix in ("[Video] ", "[Photo] ", "[Audio] "):
+            if raw_stem.startswith(prefix):
+                raw_stem = raw_stem[len(prefix) :].strip()
+                break
+        if _is_meaningful_display_title(raw_stem):
+            return sanitize_filename(raw_stem, max_length=120, fallback="media")
+
+    # Build clean stem from gallery-dl post metadata instead of random CDN hash (e.g. cyt0_ndXqyAF2RCd)
+    author = ""
+    author_obj = meta.get("author") or meta.get("user")
+    if isinstance(author_obj, dict):
+        author = str(author_obj.get("name") or author_obj.get("username") or "").strip()
+    elif isinstance(author_obj, str):
+        author = author_obj.strip()
+    if not author:
+        author = str(meta.get("username") or meta.get("uploader") or "").strip()
+
+    caption = ""
+    for key in ("title", "content", "description", "caption", "post_title"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            first_line = " ".join(val.strip().splitlines()[:2]).strip()
+            # Drop trailing t.co links common on X/Twitter captions
+            import re
+            first_line = re.sub(r"\s*https?://t\.co/\S+", "", first_line).strip()
+            if first_line:
+                caption = first_line[:90].strip()
+                break
+
+    post_id = str(
+        meta.get("tweet_id")
+        or meta.get("post_shortcode")
+        or meta.get("shortcode")
+        or meta.get("id")
+        or ""
+    ).strip()
+
+    if author and caption:
+        candidate = f"{author} - {caption}"
+    elif caption:
+        candidate = caption
+    elif author and post_id:
+        candidate = f"{author}_{post_id}"
+    else:
+        return None
+
+    return sanitize_filename(candidate, max_length=120, fallback="media")
+
+
+def _rename_gallery_outputs(
+    records: list[tuple[Path, dict[str, Any]]],
+    output_dir: Path,
+    display_title: str | None,
+) -> list[Path]:
+    """Safely rename gallery-dl downloaded files from opaque CDN hashes to clean readable names."""
+    if not records:
+        return []
+    total = len(records)
+    renamed: list[Path] = []
+    for idx, (src_path, meta) in enumerate(records, start=1):
+        if not src_path.exists():
+            continue
+        stem = _derive_gallery_item_stem(meta, display_title)
+        if not stem:
+            renamed.append(src_path)
+            continue
+        ext = src_path.suffix or ".mp4"
+        numbered_stem = f"{stem} ({idx})" if total > 1 else stem
+        candidate = output_dir / f"{numbered_stem}{ext}"
+        if candidate.resolve(strict=False) == src_path.resolve(strict=False):
+            renamed.append(src_path)
+            continue
+        counter = 2
+        while candidate.exists():
+            candidate = output_dir / f"{numbered_stem} ({counter}){ext}"
+            counter += 1
+        try:
+            src_path.rename(candidate)
+            renamed.append(candidate)
+        except OSError:
+            renamed.append(src_path)
+    return renamed
 
 
 # ---------------------------------------------------------------------------

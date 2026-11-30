@@ -478,27 +478,58 @@
     return pageUrl;
   }
 
+  const JUNK_TITLE_RE =
+    /^(video|video player|embedded video|about:blank|untitled|download|downloads|playlist|master|index|stream|manifest|follow|like|share|comment|comments|sponsored|reels|related videos?|recommended|more videos?|third-party download services?|disclaimer|privacy policy|terms of service|sign in|log in|login|register|menu|navigation|search|home|advertisement|ads?|notice|warning|error|404)$/i;
+
+  function isJunkTitle(raw) {
+    const t = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!t || t.length < 2) return true;
+    if (/^https?:\/\//i.test(t)) return true;
+    if (JUNK_TITLE_RE.test(t)) return true;
+    if (/\b(third-party download|cookie policy|privacy policy|terms of use)\b/i.test(t)) return true;
+    return false;
+  }
+
   /**
-   * Extract a video-specific title from the DOM container around `video` when on a multi-video page or feed.
+   * Extract a video-specific title from the DOM container around `video` when on a multi-video social feed.
    */
   function resolveVideoTitle(video) {
     const targetVideo = video || activeVideoElement;
+    const host = (window.location.hostname || "").toLowerCase();
+    const isSocialFeedHost =
+      host.includes("tiktok.com") ||
+      host.includes("facebook.com") ||
+      host.includes("fb.watch") ||
+      host.includes("instagram.com") ||
+      host.includes("x.com") ||
+      host.includes("twitter.com") ||
+      host.includes("reddit.com");
+
     if (targetVideo && targetVideo.isConnected) {
       const aria = (targetVideo.getAttribute("aria-label") || targetVideo.getAttribute("title") || "").trim();
-      if (aria && aria.length > 3 && !/^(video|video player|embedded video)$/i.test(aria)) {
+      if (aria && aria.length > 3 && !isJunkTitle(aria)) {
         return aria.replace(/\s+/g, " ").trim();
       }
+      // Only walk ancestor containers for per-card captions on social feeds —
+      // on movie/streaming/CDN pages, climbing ancestors hits unrelated sidebar/footer headings!
+      if (!isSocialFeedHost) {
+        return "";
+      }
+      const postCard =
+        targetVideo.closest('article, [role="article"], [data-e2e="recommend-list-item-container"], [data-e2e="feed-item"]') ||
+        null;
+      const stopNode = postCard ? postCard.parentElement : document.body;
       let node = targetVideo.parentElement;
-      for (let depth = 0; node && node !== document.body && depth < 10; depth++, node = node.parentElement) {
+      for (let depth = 0; node && node !== stopNode && node !== document.body && depth < 8; depth++, node = node.parentElement) {
         try {
           const el =
             node.querySelector('[data-e2e="video-desc"], [data-e2e="browse-video-desc"]') ||
-            node.querySelector("ytd-reel-player-header-renderer h2, #video-title, h1, h2, h3") ||
             node.querySelector('[data-testid="tweetText"]') ||
-            node.querySelector('[dir="auto"]');
+            node.querySelector("ytd-reel-player-header-renderer h2, #video-title, h1") ||
+            (postCard ? node.querySelector('[dir="auto"]') : null);
           if (el && el.textContent) {
             const txt = el.textContent.replace(/\s+/g, " ").trim();
-            if (txt && txt.length >= 3 && !/^(follow|like|share|comment|sponsored|reels)$/i.test(txt)) {
+            if (txt && txt.length >= 3 && !isJunkTitle(txt)) {
               return txt.length > 110 ? txt.slice(0, 108) + "…" : txt;
             }
           }
@@ -588,44 +619,53 @@
       }
     }
 
-    // 3. Other SPAs / general sites: query active DOM headings
-    if (!rawTitle) {
+    // 3. Other SPAs / streaming / CDN pages: prefer explicit media title, primary <h1>, or page <title>
+    //    NEVER match random <h2>/<h3> sidebar/footer headings (e.g. "Third-Party Download Services").
+    if (isJunkTitle(rawTitle)) {
+      rawTitle = "";
       try {
         if (window.top && window.top.document) {
-          rawTitle =
-            window.top.document.querySelector('.movie-title, .film-title, .video-title, [data-title], .ep-name, .entry-title, .vjs-title')?.textContent?.trim() ||
-            window.top.document.querySelector('h1.title, h2.title, h1, h2')?.textContent?.trim() ||
-            window.top.document.title;
+          const topDoc = window.top.document;
+          const candidates = [
+            topDoc.querySelector('.movie-title, .film-title, .video-title, .ep-name, .entry-title, h1.title, .vjs-title')?.textContent,
+            topDoc.querySelector('main h1, article h1, h1')?.textContent,
+            topDoc.title,
+          ];
+          rawTitle = candidates.find((c) => !isJunkTitle(c)) || "";
         }
       } catch (e) {
-        // Cross-origin iframe
+        // Cross-origin iframe (embedded CDN player) — fall through to cachedTabTitle!
       }
     }
 
-    // 4. Current document live DOM headings & document.title
-    if (!rawTitle || rawTitle === "Video" || rawTitle === "about:blank") {
-      rawTitle =
-        document.querySelector('.movie-title, .film-title, .video-title, [data-title], .ep-name, .entry-title, .vjs-title')?.textContent?.trim() ||
-        document.querySelector('h1.title, h2.title, h1, h2')?.textContent?.trim() ||
-        document.title;
+    // 4. Current document explicit title / <h1> / document.title
+    if (isJunkTitle(rawTitle)) {
+      const localCandidates = [
+        document.querySelector('.movie-title, .film-title, .video-title, .ep-name, .entry-title, h1.title, .vjs-title')?.textContent,
+        document.querySelector('main h1, article h1, h1')?.textContent,
+        document.title,
+      ];
+      rawTitle = localCandidates.find((c) => !isJunkTitle(c)) || "";
     }
 
-    // 5. Background-supplied tab title (from Chrome tabs API)
-    if (!rawTitle || rawTitle === "Video" || rawTitle === "about:blank") {
+    // 5. Background-supplied tab title (from Chrome tabs API — essential for cross-origin CDN iframes!)
+    if (isJunkTitle(rawTitle) && !isJunkTitle(cachedTabTitle)) {
       rawTitle = cachedTabTitle;
     }
 
     // 6. Meta tags as LAST resort only (never prefer static og:title over live DOM / document.title)
-    if (!rawTitle || rawTitle === "Video" || rawTitle === "about:blank") {
+    if (isJunkTitle(rawTitle)) {
       try {
         rawTitle =
           window.top.document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
-          window.top.document.querySelector('meta[name="twitter:title"]')?.getAttribute("content");
+          window.top.document.querySelector('meta[name="twitter:title"]')?.getAttribute("content") ||
+          "";
       } catch (e) {}
-      if (!rawTitle) {
+      if (isJunkTitle(rawTitle)) {
         rawTitle =
           document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
-          document.querySelector('meta[name="twitter:title"]')?.getAttribute("content");
+          document.querySelector('meta[name="twitter:title"]')?.getAttribute("content") ||
+          "";
       }
     }
 
@@ -641,6 +681,10 @@
     const SITE_SUFFIXES = [
       /\s*[|–—-]\s*YouTube.*$/i,
       /\s*[|–—-]\s*TikTok.*$/i,
+      /\s*[|–—-]\s*Facebook.*$/i,
+      /\s*[|–—-]\s*Instagram.*$/i,
+      /\s*\/\s*X$/i,
+      /\s*on\s+X\s*$/i,
       /\s*[|–—-]\s*SabayFlix.*$/i,
       /\s*[|–—-]\s*Sabay.*$/i,
       /\s*[|–—-]\s*KissKH.*$/i,
@@ -656,7 +700,7 @@
       title = title.replace(pat, "").trim();
     }
 
-    return title || cachedTabTitle || "Video";
+    return (!isJunkTitle(title) ? title : "") || (!isJunkTitle(cachedTabTitle) ? cachedTabTitle : "") || "Video";
   }
 
   function normalizeResolutionTier(height) {

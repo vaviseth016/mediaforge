@@ -73,6 +73,10 @@ class YtdlpOptionBuilder:
     def for_download(request: DownloadRequest) -> dict[str, Any]:
         options = request.options
         template = validate_output_template(options.output_template)
+        # Prevent empty-title videos (common on TikTok/social posts) from producing
+        # leading-space filenames like " [766...].mp4" by falling back to uploader/id.
+        if "%(title)s" in template:
+            template = template.replace("%(title)s", "%(title,uploader,id)s")
         # Instagram sets identical titles ("Video by <uploader>") for all videos; ensure %(id)s is present
         # to avoid WinError 183 collisions or overwriting between posts from the same creator.
         req_url = str(request.url).lower()

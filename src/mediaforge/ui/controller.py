@@ -105,6 +105,63 @@ from mediaforge.ui.i18n import tr
 from mediaforge.ui.main_window import MainWindow
 from mediaforge.ui.theme import apply_theme
 
+_GENERIC_BROWSER_TITLES: frozenset[str] = frozenset(
+    {
+        "download",
+        "downloads",
+        "video",
+        "untitled",
+        "playlist",
+        "master",
+        "index",
+        "stream",
+        "manifest",
+        "third-party download services",
+    }
+)
+
+_STRIPPABLE_MEDIA_EXTS: tuple[str, ...] = (
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".mov",
+    ".flv",
+    ".avi",
+    ".ts",
+    ".m4v",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".wav",
+    ".opus",
+    ".ogg",
+)
+
+
+def _apply_clean_browser_output_template(
+    payload_copy: dict[str, Any], raw_title: str | None
+) -> None:
+    """Set a clean ``output_template`` from *raw_title* unless already set or generic."""
+    if payload_copy.get("output_template") or not raw_title:
+        return
+    stem = str(raw_title).strip()
+    if len(stem) < 2:
+        return
+    lower = stem.lower()
+    if lower.startswith(("http://", "https://")) or lower in _GENERIC_BROWSER_TITLES:
+        return
+    if "third-party download" in lower:
+        return
+    for media_ext in _STRIPPABLE_MEDIA_EXTS:
+        if lower.endswith(media_ext) and len(stem) > len(media_ext):
+            stem = stem[: -len(media_ext)].rstrip()
+            break
+    if not stem or len(stem) < 2 or stem.lower() in _GENERIC_BROWSER_TITLES:
+        return
+    safe_stem = sanitize_filename(stem, fallback="download").replace("%", "%%")
+    payload_copy["output_template"] = f"{safe_stem}.%(ext)s"
+
 
 class _UiBridge(QObject):
     analysis_ready = Signal(object)
@@ -2526,19 +2583,7 @@ class ApplicationController(QObject):
 
                 payload_copy = dict(payload)
                 payload_copy["output_directory"] = str(chosen_dir)
-                if chosen_title and chosen_title != "download":
-                    stem = chosen_title
-                    lower_stem = stem.lower()
-                    for media_ext in (
-                        ".mp4", ".mkv", ".webm", ".mov", ".flv", ".avi",
-                        ".ts", ".m4v", ".mp3", ".m4a", ".aac", ".flac",
-                        ".wav", ".opus", ".ogg",
-                    ):
-                        if lower_stem.endswith(media_ext) and len(stem) > len(media_ext):
-                            stem = stem[: -len(media_ext)].rstrip()
-                            break
-                    safe_stem = sanitize_filename(stem, fallback="download").replace("%", "%%")
-                    payload_copy["output_template"] = f"{safe_stem}.%(ext)s"
+                _apply_clean_browser_output_template(payload_copy, chosen_title)
 
                 options = self._download_options(payload_copy)
                 request = DownloadRequest(
@@ -2600,6 +2645,7 @@ class ApplicationController(QObject):
                 with suppress(OSError):
                     routed_dir.mkdir(parents=True, exist_ok=True)
                 payload_copy["output_directory"] = str(routed_dir)
+            _apply_clean_browser_output_template(payload_copy, title)
             options = self._download_options(payload_copy)
             request = DownloadRequest(
                 url=url,

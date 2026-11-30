@@ -1335,3 +1335,120 @@ def test_p2_mixed_carousel_fixes_tiktok_short_ig_multislide_and_cdn_slides(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_p2_clean_cdn_filenames_and_extension_parity(tmp_path: Path) -> None:
+    """Verify clean human-readable filenames across gallery-dl, options, controller, and extension v1.2.6."""
+    from mediaforge.downloader import gallery_dl_backend as gdl
+    from mediaforge.downloader.models import DownloadOptions, DownloadRequest
+    from mediaforge.downloader.options import YtdlpOptionBuilder
+    from mediaforge.ui.controller import _apply_clean_browser_output_template
+
+    # 1. gallery-dl single item uses meaningful display_title (stripping [Video] badge & .mp4)
+    raw1 = tmp_path / "cyt0_ndXqyAF2RCd.mp4"
+    raw1.write_bytes(b"mp4data")
+    out1 = gdl._rename_gallery_outputs([(raw1, {})], tmp_path, "[Video] My Travel Vlog.mp4")
+    assert len(out1) == 1
+    assert out1[0].name == "My Travel Vlog.mp4"
+    assert out1[0].exists()
+
+    # 2. gallery-dl multi-slide outputs add (1), (2) numbering
+    s1 = tmp_path / "abc111.jpg"
+    s2 = tmp_path / "def222.mp4"
+    s1.write_bytes(b"img")
+    s2.write_bytes(b"vid")
+    out_multi = gdl._rename_gallery_outputs([(s1, {}), (s2, {})], tmp_path, "Summer Trip")
+    assert [p.name for p in out_multi] == ["Summer Trip (1).jpg", "Summer Trip (2).mp4"]
+
+    # 3. Generic display_title falls back to gallery-dl metadata (author - caption, t.co stripped)
+    raw3 = tmp_path / "opaque_hash_99.mp4"
+    raw3.write_bytes(b"vid3")
+    out3 = gdl._rename_gallery_outputs(
+        [(raw3, {"author": {"name": "Alice"}, "content": "Sunset clip https://t.co/abc123"})],
+        tmp_path,
+        "Third-Party Download Services",
+    )
+    assert out3[0].name == "Alice - Sunset clip.mp4"
+
+    # 4. Extension v1.2.6 Chromium & Firefox parity + junk-title guard
+    chrome_manifest = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
+    ff_manifest = json.loads((FIREFOX_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert chrome_manifest["version"] == "1.2.6"
+    assert ff_manifest["version"] == "1.2.6"
+    chrome_js = (EXT_DIR / "content.js").read_bytes()
+    ff_js = (FIREFOX_DIR / "content.js").read_bytes()
+    assert chrome_js == ff_js
+    chrome_js_text = chrome_js.decode("utf-8")
+    assert "function isJunkTitle" in chrome_js_text
+    assert "third-party download services" in chrome_js_text.lower()
+
+    # 5. YtdlpOptionBuilder falls back to uploader/id when title is empty
+    opts = YtdlpOptionBuilder.for_download(
+        DownloadRequest(
+            url="https://example.com/watch?v=123",
+            options=DownloadOptions(output_directory=tmp_path),
+        )
+    )
+    assert "%(title,uploader,id)s" in opts["outtmpl"]["default"]
+
+    # 6. Controller _apply_clean_browser_output_template handles valid vs junk/URL titles
+    payload_ok: dict[str, object] = {}
+    _apply_clean_browser_output_template(payload_ok, "Episode 05 - 100% HD.mp4")
+    assert payload_ok["output_template"] == "Episode 05 - 100%% HD.%(ext)s"
+
+    for junk in ("playlist", "video", "Third-Party Download Services", "https://cdn.example.com/master.m3u8"):
+        payload_junk: dict[str, object] = {}
+        _apply_clean_browser_output_template(payload_junk, junk)
+        assert "output_template" not in payload_junk
+
+
+def test_p2_hot_swap_reload_keeps_retired_globals_and_repatches_aria2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _reload_engine_modules preserves retired module globals and resets aria2 hook state."""
+    import sys
+    import types
+    from mediaforge.downloader import engine
+    from mediaforge.services import engine_updater as eu
+
+    pkg_root = types.ModuleType("fake_hotswap_pkg")
+    pkg_sub = types.ModuleType("fake_hotswap_pkg.sub")
+    pkg_sub.__dict__["_helper_fn"] = lambda: "ok"
+    pkg_sub.__dict__["call_helper"] = lambda: pkg_sub.__dict__["_helper_fn"]()
+    live_fn = pkg_sub.call_helper
+
+    sys.modules["fake_hotswap_pkg"] = pkg_root
+    sys.modules["fake_hotswap_pkg.sub"] = pkg_sub
+    try:
+        eu.EngineUpdateService._reload_engine_modules(("fake-hotswap-pkg",))
+        assert "fake_hotswap_pkg" not in sys.modules
+        assert "fake_hotswap_pkg.sub" not in sys.modules
+        assert live_fn() == "ok"
+    finally:
+        sys.modules.pop("fake_hotswap_pkg", None)
+        sys.modules.pop("fake_hotswap_pkg.sub", None)
+
+    # _ensure_aria2_hook_installed re-patches when Aria2cFD class identity changes after hot-swap
+    class _FakeAria2A:
+        @staticmethod
+        def _call_process(_cmd: list[str], _info: object) -> tuple[str, str, int]:
+            return "", "", 0
+
+    class _FakeAria2B:
+        @staticmethod
+        def _call_process(_cmd: list[str], _info: object) -> tuple[str, str, int]:
+            return "", "", 0
+
+    fake_ext_mod = types.ModuleType("yt_dlp.downloader.external")
+    fake_ext_mod.Aria2cFD = _FakeAria2A  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "yt_dlp.downloader.external", fake_ext_mod)
+    engine._reset_aria2_hook()
+    try:
+        engine._ensure_aria2_hook_installed()
+        assert _FakeAria2A._call_process.__name__ == "_hooked_call_process"
+
+        fake_ext_mod.Aria2cFD = _FakeAria2B  # type: ignore[attr-defined]
+        engine._ensure_aria2_hook_installed()
+        assert _FakeAria2B._call_process.__name__ == "_hooked_call_process"
+    finally:
+        engine._reset_aria2_hook()

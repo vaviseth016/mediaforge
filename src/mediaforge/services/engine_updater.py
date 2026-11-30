@@ -35,6 +35,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ENGINE_PACKAGES: tuple[str, ...] = ("yt-dlp", "gallery-dl")
 
+# Keep retired module objects alive until process exit so in-flight download
+# threads holding references to previous module globals do not hit NameError
+# after CPython clears evicted module __dict__ objects during GC.
+_RETIRED_ENGINE_MODULES: list[Any] = []
+
 
 @dataclass(frozen=True, slots=True)
 class EngineVersionInfo:
@@ -476,15 +481,35 @@ class EngineUpdateService:
         importlib.invalidate_caches()
         prefixes = tuple(pkg.replace("-", "_") for pkg in packages)
         loaded_roots = [root for root in prefixes if root in sys.modules]
+        retired: list[Any] = []
         for mod_name in list(sys.modules):
             if any(mod_name == root or mod_name.startswith(f"{root}.") for root in prefixes):
-                sys.modules.pop(mod_name, None)
+                mod = sys.modules.pop(mod_name, None)
+                if mod is not None:
+                    retired.append(mod)
+        if retired:
+            _RETIRED_ENGINE_MODULES.extend(retired)
+            if len(_RETIRED_ENGINE_MODULES) > 2048:
+                del _RETIRED_ENGINE_MODULES[:-2048]
         importlib.invalidate_caches()
         for root in loaded_roots:
             try:
                 importlib.import_module(root)
             except Exception:
                 pass
+        if "yt_dlp" in prefixes:
+            opts_mod = sys.modules.get("mediaforge.downloader.options")
+            if opts_mod is not None:
+                try:
+                    opts_mod._DEFAULT_YDL_OPTS_CACHE = None
+                except Exception:
+                    pass
+            eng_mod = sys.modules.get("mediaforge.downloader.engine")
+            if eng_mod is not None and hasattr(eng_mod, "_reset_aria2_hook"):
+                try:
+                    eng_mod._reset_aria2_hook()
+                except Exception:
+                    pass
 
 
 __all__ = [

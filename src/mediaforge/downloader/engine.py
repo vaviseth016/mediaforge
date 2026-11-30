@@ -881,6 +881,7 @@ from contextlib import contextmanager
 _ARIA2_THREAD_LOCAL = threading.local()
 _ARIA2_PATCH_LOCK = threading.Lock()
 _ARIA2_ORIGINAL_CALL_PROCESS: Callable[..., Any] | None = None
+_ARIA2_PATCHED_CLASS: type[Any] | None = None
 
 _ARIA2_UNIT_FACTORS: dict[str, float] = {
     "b": 1.0,
@@ -933,19 +934,32 @@ def _parse_aria2_eta(eta_raw: str | None) -> int | None:
     return total if matched else None
 
 
-def _ensure_aria2_hook_installed() -> None:
-    global _ARIA2_ORIGINAL_CALL_PROCESS
+def _reset_aria2_hook() -> None:
+    """Reset cached aria2c patch state so a hot-swapped yt-dlp class is re-patched."""
+    global _ARIA2_ORIGINAL_CALL_PROCESS, _ARIA2_PATCHED_CLASS
     with _ARIA2_PATCH_LOCK:
-        if _ARIA2_ORIGINAL_CALL_PROCESS is not None:
-            return
+        _ARIA2_ORIGINAL_CALL_PROCESS = None
+        _ARIA2_PATCHED_CLASS = None
+
+
+def _ensure_aria2_hook_installed() -> None:
+    global _ARIA2_ORIGINAL_CALL_PROCESS, _ARIA2_PATCHED_CLASS
+    with _ARIA2_PATCH_LOCK:
         try:
             from yt_dlp.downloader.external import Aria2cFD  # type: ignore[import-untyped]
         except Exception:
+            return
+        if (
+            _ARIA2_PATCHED_CLASS is Aria2cFD
+            and getattr(getattr(Aria2cFD, "_call_process", None), "__name__", "")
+            == "_hooked_call_process"
+        ):
             return
         orig = getattr(Aria2cFD, "_call_process", None)
         if orig is None:
             return
         _ARIA2_ORIGINAL_CALL_PROCESS = orig
+        _ARIA2_PATCHED_CLASS = Aria2cFD
 
         def _hooked_call_process(fd_self: Any, cmd: list[str], info_dict: Mapping[str, Any]) -> tuple[str, str, int]:
             ctx = getattr(_ARIA2_THREAD_LOCAL, "active_context", None)
