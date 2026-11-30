@@ -1579,14 +1579,19 @@ def test_p2_instagram_profile_tabs_and_mixed_carousel_routing(monkeypatch: pytes
     assert len(ctrl._profile_tabs(root_meta)) == 4
 
     # 3. _extract_instagram_profile keeps mixed Carousel on /p/ (not /reel/), Reels on /reel/, Photos on /p/
+    #    and tolerates standard logging.Logger lacking .traceback()
+    import logging
+
     class _FakeExtractor:
         def __init__(self, items_list: list[tuple[int, str, dict[str, object]]]) -> None:
             self._items = items_list
+            self.log = logging.getLogger("test.fake_ig")
 
         def initialize(self) -> None:
             pass
 
         def items(self):  # type: ignore[no-untyped-def]
+            self.log.traceback(RuntimeError("simulated non-fatal warning"))  # type: ignore[attr-defined]
             return iter(self._items)
 
     posts_items = [
@@ -1673,3 +1678,17 @@ def test_p2_instagram_profile_tabs_and_mixed_carousel_routing(monkeypatch: pytes
     assert combined.media_type is MediaType.COLLECTION
     assert len(combined.entries) == 5
     assert ctrl._profile_tabs(combined) == ()
+
+    # 6. YtdlpAnalyzer routes Instagram profile roots/tabs directly to GalleryDlAnalyzer (never calls yt-dlp)
+    from mediaforge.downloader.analyzer import YtdlpAnalyzer
+    from mediaforge.ui.pages.collection import _is_image_entry, _is_profile_tab_entry
+
+    def _fail_ydl(_opts: object) -> object:
+        raise AssertionError("yt-dlp must not be called for Instagram profile URLs")
+
+    yt_analyzer = YtdlpAnalyzer(ydl_factory=_fail_ydl)
+    routed_root = yt_analyzer.analyze("https://www.instagram.com/chhing4488/")
+    assert routed_root.extractor == "gallery-dl:instagram:profile_tabs"
+    for tab_entry in routed_root.entries:
+        assert _is_profile_tab_entry(tab_entry) is True
+        assert _is_image_entry(tab_entry) is False

@@ -648,6 +648,19 @@ def _build_instagram_profile_tabs(url: str, username: str) -> MediaMetadata:
     )
 
 
+class _GalleryDlLoggerCompat:
+    """Shim adding gallery-dl's ``.traceback(exc)`` method to a standard Python logger."""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def traceback(self, exc: BaseException) -> None:
+        self._wrapped.debug("gallery-dl traceback: %s", exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
 def _extract_instagram_profile(
     url: str,
     username: str,
@@ -656,7 +669,7 @@ def _extract_instagram_profile(
     progress_callback: ProgressCallback | None = None,
     request_id: UUID | None = None,
     tab: str = "posts",
-    max_entries: int = 100,
+    max_entries: int = 50,
 ) -> MediaMetadata:
     """Extract items from a specific Instagram profile tab (posts, reels, stories, highlights, tagged)."""
     if token:
@@ -690,6 +703,9 @@ def _extract_instagram_profile(
             ErrorCategory.INVALID_URL,
             f"Cannot find extractor for Instagram {normalized_tab}: {url}",
         )
+
+    if getattr(extr, "log", None) is not None and not hasattr(extr.log, "traceback"):
+        extr.log = _GalleryDlLoggerCompat(extr.log)
 
     extr.initialize()
 
@@ -896,11 +912,11 @@ def _extract_instagram_profile(
             sys.stderr = orig_stderr
 
     if not entries:
-        if is_story_feed:
+        if normalized_tab in ("reels", "stories", "highlights", "tagged"):
             raise DownloaderError(
-                ErrorCategory.EXTRACTOR_ERROR,
-                f"No active {normalized_tab} found for @{username} (or Instagram requires login cookies).",
-                suggestion="Import your browser cookies in Settings → Network → Manage Credentials to view Stories & Highlights.",
+                ErrorCategory.CONTENT_UNAVAILABLE,
+                f"No {normalized_tab} found on @{username}'s profile.",
+                suggestion="This tab currently has no items, or requires Instagram login cookies.",
             )
         raise DownloaderError(
             ErrorCategory.AUTHENTICATION_REQUIRED,

@@ -1325,14 +1325,14 @@ class ApplicationController(QObject):
                 count=f"{len(valid_tabs):,}",
             )
         )
-        options = self._analysis_options()
         self._profile_generation += 1
         generation = self._profile_generation
 
         def run() -> None:
             def analyze_tab(entry: MediaEntry) -> MediaMetadata:
                 assert entry.url is not None
-                return self.analyzer.analyze(entry.url, options=options)
+                tab_options = self._analysis_options(url=entry.url)
+                return self.analyzer.analyze(entry.url, options=tab_options)
 
             results: list[MediaMetadata] = []
             failures: list[str] = []

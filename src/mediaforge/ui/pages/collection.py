@@ -57,7 +57,27 @@ def _is_video_entry(entry: object) -> bool:
         return False
 
 
+def _is_profile_tab_entry(entry: object) -> bool:
+    mt = _value(entry, "media_type", None)
+    val = getattr(mt, "value", str(mt)).lower() if mt is not None else ""
+    if val not in ("collection", "profile"):
+        return False
+    url = str(_value(entry, "url", "")).lower().rstrip("/")
+    if any(
+        url.endswith(suffix)
+        for suffix in ("/posts", "/reels", "/highlights", "/tagged", "/videos", "/shorts", "/streams")
+    ):
+        return True
+    if "instagram.com/stories/" in url:
+        # 2 path segments (/stories/<user>) is a Stories tab; 3 segments is an individual story
+        path_tail = url.split("instagram.com/stories/", 1)[1].strip("/")
+        return "/" not in path_tail
+    return False
+
+
 def _is_image_entry(entry: object) -> bool:
+    if _is_profile_tab_entry(entry):
+        return False
     mt = _value(entry, "media_type", None)
     if mt is not None:
         val = getattr(mt, "value", str(mt)).lower()
@@ -117,6 +137,10 @@ class CollectionTableModel(QAbstractTableModel):
             if column == 2:
                 return str(_value(entry, "title", "Untitled item"))
             if column == 3:
+                if _is_profile_tab_entry(entry):
+                    return tr("Tab")
+                if str(_value(entry, "title", "")).startswith("[Carousel]"):
+                    return tr("Carousel")
                 if _is_image_entry(entry):
                     return tr("Photo")
                 return _duration(_value(entry, "duration_seconds", _value(entry, "duration")))

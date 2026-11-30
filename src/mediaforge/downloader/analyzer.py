@@ -49,6 +49,7 @@ from .gallery_dl_backend import (
     is_gallery_dl_candidate,
     is_tiktok_short_url,
     resolve_tiktok_short_url,
+    _parse_instagram_profile_url,
 )
 from .direct_downloader import DirectFileAnalyzer, is_direct_file_candidate
 from .cloud_resolvers import CloudStorageResolver, is_cloud_file_url
@@ -119,6 +120,17 @@ class YtdlpAnalyzer:
             source_url = expand_short_url(source_url)
         if is_tiktok_short_url(source_url):
             source_url = resolve_tiktok_short_url(source_url)
+
+        # Instagram profile roots & feed tabs (Posts, Reels, Stories, Highlights)
+        # route directly to GalleryDlAnalyzer without invoking yt-dlp or Playwright.
+        is_ig_profile, _ig_user = _parse_instagram_profile_url(source_url)
+        if is_ig_profile:
+            return GalleryDlAnalyzer(logger=self._logger).analyze(
+                source_url,
+                options=options,
+                cancellation_token=token,
+                progress_callback=progress_callback,
+            )
 
         # Mixed-media carousel posts (TikTok /photo/, Instagram /p/) are handled better by
         # gallery-dl first so all slides (photos + videos + audio) are returned instead of
