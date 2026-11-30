@@ -1788,6 +1788,10 @@ def test_p2_facebook_profile_tabs_and_routing() -> None:
     # 1. URL parsing across username profiles, numeric profiles, and direct media URLs
     assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025") == ("vibol.sreynith.2025", None, False)
     assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/photos") == ("vibol.sreynith.2025", "photos", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/sievmey1212/reels/") == ("sievmey1212", "reels", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/sievmey1212/photos") == ("sievmey1212", "photos", False)
+    assert gdl._parse_facebook_profile_tab("https://www.facebook.com/photo/?fbid=122118498459325614") == (None, None, False)
+    assert gdl.is_gallery_dl_candidate("https://www.facebook.com/photo/?fbid=122118498459325614") is True
     assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/photos_albums") == ("vibol.sreynith.2025", "photos_albums", False)
     assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/reels") == ("vibol.sreynith.2025", "reels", False)
     assert gdl._parse_facebook_profile_tab("https://www.facebook.com/vibol.sreynith.2025/videos") == ("vibol.sreynith.2025", "videos", False)

@@ -1348,43 +1348,22 @@ def _parse_clock_duration(text: str) -> int | None:
     return nums[0] * 3600 + nums[1] * 60 + nums[2]
 
 
-def _extract_facebook_profile_videos(
-    url: str,
-    identifier: str,
-    *,
-    tab: str = "videos",
-    is_numeric_id: bool = False,
+def _facebook_playwright_collect(
+    feed_url: str,
+    cookies: CookieConfig | None,
+    js_evaluator: str,
     token: CancellationToken | None = None,
-    cookies: CookieConfig | None = None,
-    progress_callback: ProgressCallback | None = None,
-    request_id: UUID | None = None,
-    max_entries: int = 50,
-) -> MediaMetadata:
-    """Collect Reels or Videos from a Facebook profile using Playwright + cookies."""
-    import re
+    *,
+    scroll_passes: int = 3,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Open *feed_url* in headless Playwright with Facebook cookies, scroll, and evaluate *js_evaluator*."""
     from playwright.sync_api import sync_playwright
     from .site_headers import CHROME_USER_AGENT
 
     if token:
         token.raise_if_cancelled()
 
-    normalized_tab = "reels" if tab == "reels" else "videos"
-    feed_url = _facebook_tab_url(identifier, normalized_tab, is_numeric_id=is_numeric_id)
     pw_cookies = _load_netscape_cookies_for_playwright(cookies, "facebook.com")
-
-    _safe_emit(
-        progress_callback,
-        ProgressEvent(
-            request_id=request_id or uuid4(),
-            stage=DownloadStage.ANALYZING,
-            message=f"Loading Facebook {normalized_tab} via Playwright…",
-            percent=25.0,
-        ),
-        _log,
-    )
-
-    raw_links: list[dict[str, str]] = []
-    page_title = ""
     with sync_playwright() as pw:
         browser = None
         for channel in ("chrome", "msedge", None):
@@ -1400,7 +1379,7 @@ def _extract_facebook_profile_videos(
         if browser is None:
             raise DownloaderError(
                 ErrorCategory.DEPENDENCY_MISSING,
-                "No Chromium/Chrome/Edge browser available to load Facebook videos.",
+                "No Chromium/Chrome/Edge browser available to load Facebook profile media.",
             )
         try:
             context = browser.new_context(user_agent=CHROME_USER_AGENT)
@@ -1409,22 +1388,178 @@ def _extract_facebook_profile_videos(
             page = context.new_page()
             page.goto(feed_url, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(2500)
-            for _ in range(2):
+            for _ in range(scroll_passes):
                 if token:
                     token.raise_if_cancelled()
-                page.evaluate("window.scrollBy(0, 1400)")
-                page.wait_for_timeout(1200)
+                page.evaluate("window.scrollBy(0, 1600)")
+                page.wait_for_timeout(1100)
             page_title = str(page.title() or "").strip()
-            raw_links = page.evaluate(
-                """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
-                    href: a.href || '',
-                    aria: a.getAttribute('aria-label') || '',
-                    text: (a.innerText || '').trim().slice(0, 140),
-                    img: (a.querySelector('img') && a.querySelector('img').src) || ''
-                })).filter(x => /\\/reel\\/\\d+|\\/videos\\/\\d+|\\/watch\\/\\?v=\\d+/.test(x.href))"""
-            )
+            raw_items = page.evaluate(js_evaluator) or []
+            return page_title, raw_items
         finally:
             browser.close()
+
+
+def _extract_facebook_profile_photos_fast(
+    url: str,
+    identifier: str,
+    *,
+    is_numeric_id: bool = False,
+    token: CancellationToken | None = None,
+    cookies: CookieConfig | None = None,
+    progress_callback: ProgressCallback | None = None,
+    request_id: UUID | None = None,
+    max_entries: int = 50,
+) -> MediaMetadata | None:
+    """Fast Playwright discovery for Facebook /photos grid (~12s for up to 50 photos).
+
+    Each item points to ``https://www.facebook.com/photo/?fbid=<id>`` so downloading
+    fetches full original resolution via gallery-dl's ``FacebookPhotoExtractor``.
+    Returns ``None`` if Playwright is unavailable or finds 0 photos so callers fall back
+    cleanly to ``_extract_facebook_profile_gallery``.
+    """
+    import re
+
+    if token:
+        token.raise_if_cancelled()
+
+    feed_url = _facebook_tab_url(identifier, "photos", is_numeric_id=is_numeric_id)
+    _safe_emit(
+        progress_callback,
+        ProgressEvent(
+            request_id=request_id or uuid4(),
+            stage=DownloadStage.ANALYZING,
+            message=f"Loading Facebook photos from {identifier}…",
+            percent=25.0,
+        ),
+        _log,
+    )
+
+    page_title, raw_items = _facebook_playwright_collect(
+        feed_url,
+        cookies,
+        """() => Array.from(document.querySelectorAll('a[href*="photo"]')).map(a => {
+            const img = a.querySelector('img');
+            return {
+                href: a.href || '',
+                src: img ? (img.src || '') : '',
+                alt: img ? (img.alt || '').trim().slice(0, 100) : ''
+            };
+        }).filter(x => x.src && /fbid=|\\/photos\\//.test(x.href))""",
+        token=token,
+        scroll_passes=3,
+    )
+
+    if token:
+        token.raise_if_cancelled()
+
+    fbid_re = re.compile(r"(?:fbid=|/photos/(?:[^/]+/)?)(\d+)")
+    clean_owner = re.sub(r"\s*\|\s*Facebook.*$", "", page_title, flags=re.I).strip() or identifier
+    auto_alt_re = re.compile(r"^(?:May be an image|No photo description|Photo by )", re.I)
+
+    seen_ids: set[str] = set()
+    entries: list[MediaEntry] = []
+    thumbnails: list[ThumbnailInfo] = []
+
+    for item in raw_items:
+        href = str(item.get("href") or "")
+        match = fbid_re.search(href)
+        if not match:
+            continue
+        fbid = match.group(1)
+        if fbid in seen_ids:
+            continue
+        seen_ids.add(fbid)
+
+        idx = len(entries) + 1
+        alt = str(item.get("alt") or "").strip()
+        if alt and not auto_alt_re.match(alt):
+            caption = alt[:75].rstrip() + ("…" if len(alt) > 75 else "")
+            title = f"[Photo] {caption}"
+        else:
+            title = f"[Photo] {clean_owner} #{idx}"
+
+        thumb_url = str(item.get("src") or "").strip() or None
+        if thumb_url and len(thumbnails) < 5:
+            thumbnails.append(ThumbnailInfo(url=thumb_url))
+
+        entries.append(
+            MediaEntry(
+                media_id=fbid,
+                title=title,
+                url=f"https://www.facebook.com/photo/?fbid={fbid}",
+                index=idx,
+                thumbnail_url=thumb_url,
+                uploader=clean_owner,
+                media_type=MediaType.IMAGE,
+            )
+        )
+        if len(entries) >= max_entries:
+            break
+
+    if not entries:
+        return None
+
+    return MediaMetadata(
+        media_id=f"facebook_photos_{identifier}",
+        source_url=url,
+        title=f"{clean_owner} — Photos",
+        extractor="gallery-dl:facebook:photos",
+        media_type=MediaType.COLLECTION,
+        webpage_url=feed_url,
+        uploader=clean_owner,
+        uploader_id=identifier,
+        thumbnails=tuple(thumbnails),
+        entries=tuple(entries),
+        playlist_count=len(entries),
+        estimated_size=FileSizeEstimate(None, SizeAccuracy.UNKNOWN),
+    )
+
+
+def _extract_facebook_profile_videos(
+    url: str,
+    identifier: str,
+    *,
+    tab: str = "videos",
+    is_numeric_id: bool = False,
+    token: CancellationToken | None = None,
+    cookies: CookieConfig | None = None,
+    progress_callback: ProgressCallback | None = None,
+    request_id: UUID | None = None,
+    max_entries: int = 50,
+) -> MediaMetadata:
+    """Collect Reels or Videos from a Facebook profile using Playwright + cookies."""
+    import re
+
+    if token:
+        token.raise_if_cancelled()
+
+    normalized_tab = "reels" if tab == "reels" else "videos"
+    feed_url = _facebook_tab_url(identifier, normalized_tab, is_numeric_id=is_numeric_id)
+
+    _safe_emit(
+        progress_callback,
+        ProgressEvent(
+            request_id=request_id or uuid4(),
+            stage=DownloadStage.ANALYZING,
+            message=f"Loading Facebook {normalized_tab} via Playwright…",
+            percent=25.0,
+        ),
+        _log,
+    )
+
+    page_title, raw_links = _facebook_playwright_collect(
+        feed_url,
+        cookies,
+        """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+            href: a.href || '',
+            aria: a.getAttribute('aria-label') || '',
+            text: (a.innerText || '').trim().slice(0, 140),
+            img: (a.querySelector('img') && a.querySelector('img').src) || ''
+        })).filter(x => /\\/reel\\/\\d+|\\/videos\\/\\d+|\\/watch\\/\\?v=\\d+/.test(x.href))""",
+        token=token,
+        scroll_passes=3,
+    )
 
     if token:
         token.raise_if_cancelled()
@@ -1603,7 +1738,38 @@ class GalleryDlAnalyzer:
         fb_id, fb_tab, fb_is_num = _parse_facebook_profile_tab(url)
         if fb_id and fb_tab is None:
             return _build_facebook_profile_tabs(url, fb_id, is_numeric_id=fb_is_num)
-        if fb_id and fb_tab in ("photos", "photos_albums"):
+        if fb_id and fb_tab == "photos":
+            tab_cookies = getattr(options, "cookies", None) if options else None
+            try:
+                fast_photos = _extract_facebook_profile_photos_fast(
+                    url=url,
+                    identifier=fb_id,
+                    is_numeric_id=fb_is_num,
+                    token=token,
+                    cookies=tab_cookies,
+                    progress_callback=progress_callback,
+                    request_id=request_id,
+                )
+                if fast_photos is not None:
+                    return fast_photos
+            except DownloadCancelled:
+                raise
+            except Exception as fast_err:
+                self._logger.debug(
+                    "Fast Playwright Facebook photos collector skipped/failed, falling back to gallery-dl: %s",
+                    fast_err,
+                )
+            return _extract_facebook_profile_gallery(
+                url=url,
+                identifier=fb_id,
+                tab="photos",
+                is_numeric_id=fb_is_num,
+                token=token,
+                cookies=tab_cookies,
+                progress_callback=progress_callback,
+                request_id=request_id,
+            )
+        if fb_id and fb_tab == "photos_albums":
             return _extract_facebook_profile_gallery(
                 url=url,
                 identifier=fb_id,
@@ -2008,8 +2174,13 @@ class GalleryDlDownloadEngine:
             except Exception as cdn_err:
                 self._logger.debug("Direct CDN slide download failed for %s: %s", url, cdn_err)
 
-        # For Facebook posts, download directly using our Facebook post extractor
-        if _is_facebook_url(url):
+        # For Facebook posts without a dedicated authenticated gallery-dl extractor
+        # (/photo/?fbid= and /media/set use authenticated DownloadJob for full-res downloads).
+        prefer_authenticated_fb = (
+            ("fbid=" in url.lower() or "/media/set" in url.lower())
+            and _find_extractor(url) is not None
+        )
+        if _is_facebook_url(url) and not prefer_authenticated_fb:
             try:
                 img_urls, img_metas = _extract_facebook_post(url, token)
                 for i, (i_url, meta) in enumerate(zip(img_urls, img_metas), start=1):
