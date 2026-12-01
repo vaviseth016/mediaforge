@@ -265,6 +265,7 @@ class SettingsPage(QWidget):
         )
 
         self.confirm_downloads = ToggleSwitch()
+        self.confirm_delete = ToggleSwitch()
         self.category_routing = ToggleSwitch()
         self.auto_resume_reconnect = ToggleSwitch()
         self.post_queue_action = self._combo(
@@ -289,6 +290,12 @@ class SettingsPage(QWidget):
                 tr("Show IDM-style confirmation popup with filename and destination before downloading"),
                 self.confirm_downloads,
                 icon_name="intake",
+            ),
+            SettingsCard(
+                tr("Deletion Confirmation Dialog"),
+                tr("Ask before removing downloads from Queue or History, with an option to move files to Recycle Bin"),
+                self.confirm_delete,
+                icon_name="clear",
             ),
             SettingsCard(tr("Preferred Resolution"), tr("Default resolution target when analyzing media"), self.default_quality, icon_name="video"),
             SettingsCard(tr("Default File Format"), tr("Container format for video and audio remuxing"), self.default_container, icon_name="file"),
@@ -549,6 +556,7 @@ class SettingsPage(QWidget):
         self.filename_template.setText(str(_value(settings, "filename_template", "")))
         self._set_combo(self.overwrite, _value(settings, "overwrite_behavior", "rename"))
         self.confirm_downloads.setChecked(bool(_value(settings, "confirm_downloads", True)))
+        self.confirm_delete.setChecked(bool(_value(settings, "confirm_delete", True)))
         self.category_routing.setChecked(bool(_value(settings, "category_routing_enabled", True)))
         self.auto_resume_reconnect.setChecked(bool(_value(settings, "auto_resume_on_reconnect", True)))
         self._set_combo(self.post_queue_action, _value(settings, "post_queue_action", "none"))
@@ -618,6 +626,7 @@ class SettingsPage(QWidget):
             "filename_template": self.filename_template.text().strip(),
             "overwrite_behavior": self.overwrite.currentData(),
             "confirm_downloads": self.confirm_downloads.isChecked(),
+            "confirm_delete": self.confirm_delete.isChecked(),
             "category_routing_enabled": self.category_routing.isChecked(),
             "auto_resume_on_reconnect": self.auto_resume_reconnect.isChecked(),
             "post_queue_action": self.post_queue_action.currentData() or "none",

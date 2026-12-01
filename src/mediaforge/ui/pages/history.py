@@ -314,7 +314,9 @@ class HistoryPage(QWidget):
     open_folder_requested = Signal(object)
     copy_url_requested = Signal(str)
     remove_requested = Signal(object)
+    remove_batch_requested = Signal(list)
     delete_file_requested = Signal(object)
+    delete_files_batch_requested = Signal(list)
     details_requested = Signal(object)
     clear_requested = Signal()
 
@@ -442,7 +444,7 @@ class HistoryPage(QWidget):
         self.remove_btn.setIcon(get_sf_icon("clear", size=14))
         self.remove_btn.setIconSize(QSize(14, 14))
         self.remove_btn.setMinimumWidth(145)
-        self.remove_btn.clicked.connect(lambda: self._emit(self.remove_requested))
+        self.remove_btn.clicked.connect(self._emit_remove_selected)
 
         actions.addWidget(copy)
         actions.addWidget(self.remove_btn)
@@ -491,7 +493,7 @@ class HistoryPage(QWidget):
 
     def _handle_clear_clicked(self) -> None:
         if self._selected_records():
-            self._emit(self.remove_requested)
+            self._emit_remove_selected()
         else:
             self.clear_requested.emit()
 
@@ -521,6 +523,16 @@ class HistoryPage(QWidget):
     def _selected(self) -> dict[str, Any] | None:
         records = self._selected_records()
         return records[0] if records else None
+
+    def _emit_remove_selected(self) -> None:
+        records = self._selected_records()
+        if records:
+            self.remove_batch_requested.emit(records)
+
+    def _emit_delete_files_selected(self) -> None:
+        records = self._selected_records()
+        if records:
+            self.delete_files_batch_requested.emit(records)
 
     def _emit(self, signal: Any) -> None:
         records = self._selected_records()
@@ -642,7 +654,9 @@ class HistoryPage(QWidget):
         remove_act = QAction(f"{tr('Delete Record from History')}{suffix}", menu)
         remove_act.setIcon(get_menu_icon("clear", size=14))
         remove_act.triggered.connect(
-            lambda: [self.remove_requested.emit(r) for r in selected_records]
+            lambda _checked=False, recs=list(selected_records): self.remove_batch_requested.emit(
+                recs
+            )
         )
         menu.addAction(remove_act)
 
@@ -650,7 +664,9 @@ class HistoryPage(QWidget):
         delete_file_act = QAction(f"{tr('Delete File from Disk…')}{suffix}", menu)
         delete_file_act.setIcon(get_menu_icon("clear", size=14))
         delete_file_act.triggered.connect(
-            lambda: [self.delete_file_requested.emit(r) for r in selected_records]
+            lambda _checked=False, recs=list(selected_records): (
+                self.delete_files_batch_requested.emit(recs)
+            )
         )
         menu.addAction(delete_file_act)
 
@@ -674,7 +690,7 @@ class HistoryPage(QWidget):
             event.accept()
             return
         if event.key() == Qt.Key.Key_Delete:
-            self._emit(self.remove_requested)
+            self._emit_remove_selected()
             event.accept()
             return
         super().keyPressEvent(event)

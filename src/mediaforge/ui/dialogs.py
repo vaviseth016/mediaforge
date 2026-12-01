@@ -255,6 +255,118 @@ class BatchReviewDialog(FluentContentDialog):
         ]
 
 
+class ConfirmDeleteDialog(FluentContentDialog):
+    """IDM-style confirmation dialog for removing Queue/History downloads and optional disk files."""
+
+    def __init__(
+        self,
+        *,
+        item_count: int,
+        single_title: str | None = None,
+        disk_file_count: int = 0,
+        source_label: str = "MediaForge list of downloads",
+        default_delete_files: bool = False,
+        show_dont_ask_again: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        normalized_count = max(1, int(item_count))
+        if normalized_count <= 1 and single_title:
+            subtitle = tr(
+                'Are you sure you want to delete "{title}" from {source}?',
+                title=single_title,
+                source=source_label,
+            )
+        else:
+            subtitle = tr(
+                "Are you sure you want to delete {count} selected downloads from {source}?",
+                count=f"{normalized_count:,}",
+                source=source_label,
+            )
+        super().__init__(
+            title=tr("Confirm deletion of downloads"),
+            subtitle=subtitle,
+            parent=parent,
+        )
+        self.setMinimumWidth(480)
+        self._show_dont_ask_again = bool(show_dont_ask_again)
+
+        self.delete_files_checkbox = QCheckBox(
+            tr("Delete completely downloaded files from your hard disk as well. Be careful!")
+        )
+        has_disk_files = disk_file_count > 0
+        self.delete_files_checkbox.setEnabled(has_disk_files)
+        self.delete_files_checkbox.setChecked(bool(default_delete_files and has_disk_files))
+        self.content_layout.addWidget(self.delete_files_checkbox)
+
+        if has_disk_files:
+            hint = tr(
+                "{count} downloaded file(s) found on disk — will be moved to the Recycle Bin.",
+                count=f"{disk_file_count:,}",
+            )
+        else:
+            hint = tr("No completed downloaded files found on disk for the selected item(s).")
+        self.disk_hint_label = QLabel(hint)
+        self.disk_hint_label.setObjectName("Muted")
+        self.disk_hint_label.setWordWrap(True)
+        self.disk_hint_label.setContentsMargins(24, 0, 0, 2)
+        self.content_layout.addWidget(self.disk_hint_label)
+
+        self.dont_ask_checkbox = QCheckBox(tr("Don't show this dialog again"))
+        self.dont_ask_checkbox.setVisible(self._show_dont_ask_again)
+        self.content_layout.addWidget(self.dont_ask_checkbox)
+
+        self.button_box.setStandardButtons(
+            QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No
+        )
+        yes_btn = self.button_box.button(QDialogButtonBox.StandardButton.Yes)
+        no_btn = self.button_box.button(QDialogButtonBox.StandardButton.No)
+        assert yes_btn is not None and no_btn is not None
+        self.yes_button: QPushButton = yes_btn
+        self.no_button: QPushButton = no_btn
+        self.no_button.setText(tr("No"))
+        if self.delete_files_checkbox.isChecked():
+            self.no_button.setFocus()
+            self.no_button.setDefault(True)
+        else:
+            self.yes_button.setDefault(True)
+
+        self.delete_files_checkbox.toggled.connect(self._sync_ui_state)
+        self._sync_ui_state()
+
+    def _sync_ui_state(self) -> None:
+        deleting_files = self.delete_files
+        if deleting_files:
+            self.dont_ask_checkbox.setChecked(False)
+            self.dont_ask_checkbox.setEnabled(False)
+            self.dont_ask_checkbox.setToolTip(
+                tr("Disabled while disk deletion is checked so files are never deleted silently.")
+            )
+            self.yes_button.setText(tr("Delete Files"))
+            self.yes_button.setProperty("role", "danger")
+        else:
+            self.dont_ask_checkbox.setEnabled(self._show_dont_ask_again)
+            self.dont_ask_checkbox.setToolTip("")
+            self.yes_button.setText(tr("Yes"))
+            self.yes_button.setProperty("role", "primary")
+        self.yes_button.style().unpolish(self.yes_button)
+        self.yes_button.style().polish(self.yes_button)
+
+    @property
+    def delete_files(self) -> bool:
+        return bool(
+            self.delete_files_checkbox.isEnabled() and self.delete_files_checkbox.isChecked()
+        )
+
+    @property
+    def dont_show_again(self) -> bool:
+        return bool(
+            self._show_dont_ask_again
+            and not self.dont_ask_checkbox.isHidden()
+            and self.dont_ask_checkbox.isEnabled()
+            and self.dont_ask_checkbox.isChecked()
+        )
+
+
 class JobDetailsDialog(FluentContentDialog):
     """Inspectable job state without exposing cookie or header values."""
 

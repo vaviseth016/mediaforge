@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from mediaforge.core.autostart import set_autostart_enabled
 from mediaforge.core.config import Settings, SettingsStore
@@ -86,7 +86,7 @@ from mediaforge.downloader.paths import sanitize_filename
 from mediaforge.downloader.progress import CancellationToken, ProgressEvent
 from mediaforge.downloader.queue import DownloadQueue, QueueEvent
 from mediaforge.downloader.urls import extract_url_candidates, validate_media_url
-from mediaforge.services.system import open_directory, open_file
+from mediaforge.services.system import delete_local_path, open_directory, open_file
 from mediaforge.services.thumbnails import ThumbnailCache
 from mediaforge.services.browser_bridge import BrowserBridgeServer
 from mediaforge.services.clipboard_monitor import ClipboardMonitor
@@ -102,7 +102,7 @@ from mediaforge.services.automation import (
     QueueScheduler,
 )
 from mediaforge import APP_DISPLAY_NAME
-from mediaforge.ui.dialogs import BatchReviewDialog, JobDetailsDialog
+from mediaforge.ui.dialogs import BatchReviewDialog, ConfirmDeleteDialog, JobDetailsDialog
 from mediaforge.ui.i18n import tr
 from mediaforge.ui.main_window import MainWindow
 from mediaforge.ui.theme import apply_theme
@@ -476,6 +476,7 @@ class ApplicationController(QObject):
         queue.cancel_requested.connect(self.cancel_job)
         queue.retry_requested.connect(self.retry_job)
         queue.remove_requested.connect(self.remove_job)
+        queue.remove_batch_requested.connect(self.remove_jobs)
         queue.open_file_requested.connect(self.open_job_file)
         queue.open_folder_requested.connect(self.open_job_folder)
         queue.copy_url_requested.connect(self.copy_text)
@@ -489,8 +490,12 @@ class ApplicationController(QObject):
         history.open_folder_requested.connect(self.open_history_folder)
         history.copy_url_requested.connect(self.copy_text)
         history.remove_requested.connect(self.remove_history)
+        history.remove_batch_requested.connect(self.remove_history_records)
         history.clear_requested.connect(self.clear_history)
         history.delete_file_requested.connect(self.delete_history_file)
+        history.delete_files_batch_requested.connect(
+            lambda recs: self.remove_history_records(recs, default_delete_files=True)
+        )
         history.details_requested.connect(self.show_job_details)
 
         sources = self.window.sources_page
@@ -1791,18 +1796,151 @@ class ApplicationController(QObject):
             except InvalidStateTransition as exc:
                 self.window.set_status(str(exc), 5000)
 
+    def _collect_job_disk_files(self, jobs: Sequence[DownloadJob]) -> list[Path]:
+        all_jobs: list[DownloadJob] = []
+        seen_job_ids: set[UUID] = set()
+        for root in jobs:
+            for item in (root, *self.queue.children_of(root.job_id)):
+                if item.job_id not in seen_job_ids:
+                    seen_job_ids.add(item.job_id)
+                    all_jobs.append(item)
+
+        paths: list[Path] = []
+        seen_paths: set[Path] = set()
+        for job in all_jobs:
+            candidates: list[Path] = []
+            if job.result and job.result.output_files:
+                candidates.extend(Path(str(p)) for p in job.result.output_files if p)
+            elif job.state is JobState.COMPLETED and job.latest_progress.filename:
+                candidate = Path(job.latest_progress.filename)
+                if not candidate.is_absolute():
+                    candidate = job.request.options.output_directory / candidate
+                candidates.append(candidate)
+            for candidate in candidates:
+                resolved = candidate.resolve(strict=False)
+                if resolved in seen_paths:
+                    continue
+                if candidate.is_file() or candidate.is_dir():
+                    seen_paths.add(resolved)
+                    paths.append(candidate)
+        return paths
+
+    def _delete_disk_files(self, disk_files: Sequence[Path]) -> tuple[int, list[str]]:
+        deleted = 0
+        failed: list[str] = []
+        for path in disk_files:
+            try:
+                if delete_local_path(path):
+                    deleted += 1
+            except Exception as exc:
+                failed.append(f"{path.name}: {exc}")
+        if failed:
+            QMessageBox.warning(
+                self.window,
+                tr("Delete Failed"),
+                tr(
+                    "Could not delete some files from disk:\n\n{errors}",
+                    errors="\n".join(failed[:8]),
+                ),
+            )
+        return deleted, failed
+
+    def _confirm_deletion(
+        self,
+        *,
+        item_count: int,
+        single_title: str | None,
+        disk_files: Sequence[Path],
+        source_label: str,
+        default_delete_files: bool = False,
+    ) -> tuple[bool, bool]:
+        if not default_delete_files and not getattr(self.settings, "confirm_delete", True):
+            return (True, False)
+        dialog = ConfirmDeleteDialog(
+            item_count=item_count,
+            single_title=single_title,
+            disk_file_count=len(disk_files),
+            source_label=source_label,
+            default_delete_files=default_delete_files,
+            show_dont_ask_again=not default_delete_files,
+            parent=self.window,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return (False, False)
+        if dialog.dont_show_again:
+            try:
+                self.settings = self.settings.with_updates(confirm_delete=False)
+                self.settings_store.save(self.settings)
+                if hasattr(self.window, "settings_page"):
+                    self.window.settings_page.load_settings(self.settings.to_dict())
+            except Exception:
+                self.logger.debug("Could not persist confirm_delete preference", exc_info=True)
+        return (True, dialog.delete_files)
+
     @Slot(str)
     def remove_job(self, job_id: str) -> None:
-        job = self._job(job_id)
-        if job:
+        self.remove_jobs([job_id])
+
+    @Slot(object)
+    def remove_jobs(self, job_ids: object) -> None:
+        raw_ids = (
+            list(job_ids)
+            if isinstance(job_ids, (list, tuple, set))
+            else ([job_ids] if job_ids else [])
+        )
+        target_jobs: list[DownloadJob] = []
+        seen_ids: set[UUID] = set()
+        for raw_id in raw_ids:
+            job = self._job(str(raw_id))
+            if job is not None and job.job_id not in seen_ids:
+                seen_ids.add(job.job_id)
+                target_jobs.append(job)
+        if not target_jobs:
+            return
+
+        single_title = (
+            _resolve_queue_item_title(target_jobs[0], target_jobs[0].metadata)
+            if len(target_jobs) == 1
+            else None
+        )
+        disk_files = self._collect_job_disk_files(target_jobs)
+        confirmed, delete_files = self._confirm_deletion(
+            item_count=len(target_jobs),
+            single_title=single_title,
+            disk_files=disk_files,
+            source_label=tr("MediaForge queue"),
+        )
+        if not confirmed:
+            return
+
+        removed = 0
+        for job in target_jobs:
             with self._tokens_lock:
                 token = self._tokens.get(job.job_id)
             if token:
                 token.cancel("Removed by user")
             try:
                 self.queue.remove_tree(job.job_id, allow_active=True)
+                removed += 1
             except ValueError as exc:
                 self.window.set_status(str(exc), 5000)
+
+        deleted_count = 0
+        if delete_files and disk_files:
+            deleted_count, _failed = self._delete_disk_files(disk_files)
+        self.refresh_queue()
+        if removed:
+            if deleted_count:
+                self.window.set_status(
+                    tr(
+                        "Removed {removed} download(s) and moved {deleted} file(s) to Recycle Bin",
+                        removed=removed,
+                        deleted=deleted_count,
+                    ),
+                    5000,
+                )
+            else:
+                self.window.set_status(tr("Removed {removed} download(s)", removed=removed), 4000)
 
     @Slot()
     def clear_completed(self) -> None:
@@ -1939,43 +2077,79 @@ class ApplicationController(QObject):
 
     @Slot(object)
     def remove_history(self, record: object) -> None:
-        if isinstance(record, Mapping) and record.get("id"):
-            self.database.delete_history(str(record["id"]))
-            self.refresh_history()
+        if isinstance(record, Mapping):
+            self.remove_history_records([record])
 
     @Slot(object)
     def delete_history_file(self, record: object) -> None:
-        if not isinstance(record, Mapping):
-            return
-        output_path = record.get("output_path")
-        title = record.get("title") or tr("this media file")
-        reply = QMessageBox.question(
-            self.window,
-            tr("Delete File Permanently"),
-            tr(
-                f"Are you sure you want to permanently delete:\n\n{title}\n\n"
-                "from your disk? This cannot be undone."
-            ),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
+        if isinstance(record, Mapping):
+            self.remove_history_records([record], default_delete_files=True)
+
+    @Slot(object)
+    def remove_history_records(
+        self, records: object, *, default_delete_files: bool = False
+    ) -> None:
+        raw_records = (
+            [r for r in records if isinstance(r, Mapping)]
+            if isinstance(records, (list, tuple))
+            else ([records] if isinstance(records, Mapping) else [])
         )
-        if reply == QMessageBox.StandardButton.Yes:
-            if output_path:
-                try:
-                    p = Path(str(output_path))
-                    if p.is_file():
-                        p.unlink(missing_ok=True)
-                    elif p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
-                except Exception as exc:
-                    QMessageBox.warning(
-                        self.window,
-                        tr("Delete Failed"),
-                        tr(f"Could not delete file from disk:\n{exc}"),
-                    )
-            if record.get("id"):
-                self.database.delete_history(str(record["id"]))
-                self.refresh_history()
+        if not raw_records:
+            return
+
+        disk_files: list[Path] = []
+        seen_paths: set[Path] = set()
+        for rec in raw_records:
+            output_path = rec.get("output_path")
+            if not output_path:
+                continue
+            candidate = Path(str(output_path))
+            resolved = candidate.resolve(strict=False)
+            if resolved in seen_paths:
+                continue
+            if candidate.is_file() or candidate.is_dir():
+                seen_paths.add(resolved)
+                disk_files.append(candidate)
+
+        single_title = (
+            str(raw_records[0].get("title") or raw_records[0].get("source_url") or tr("this media file"))
+            if len(raw_records) == 1
+            else None
+        )
+        confirmed, delete_files = self._confirm_deletion(
+            item_count=len(raw_records),
+            single_title=single_title,
+            disk_files=disk_files,
+            source_label=tr("download history"),
+            default_delete_files=default_delete_files,
+        )
+        if not confirmed:
+            return
+
+        deleted_count = 0
+        if delete_files and disk_files:
+            deleted_count, _failed = self._delete_disk_files(disk_files)
+
+        removed = 0
+        for rec in raw_records:
+            if rec.get("id"):
+                self.database.delete_history(str(rec["id"]))
+                removed += 1
+        self.refresh_history()
+        if removed:
+            if deleted_count:
+                self.window.set_status(
+                    tr(
+                        "Removed {removed} history item(s) and moved {deleted} file(s) to Recycle Bin",
+                        removed=removed,
+                        deleted=deleted_count,
+                    ),
+                    5000,
+                )
+            else:
+                self.window.set_status(
+                    tr("Removed {removed} history item(s)", removed=removed), 4000
+                )
 
     @Slot()
     def clear_history(self) -> None:

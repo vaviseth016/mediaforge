@@ -95,6 +95,7 @@ class Settings:
     duplicate_behavior: str = "ask"
     skip_previously_downloaded: bool = True
     confirm_downloads: bool = True
+    confirm_delete: bool = True
     category_routing_enabled: bool = True
     auto_resume_on_reconnect: bool = True
     schedule_enabled: bool = False
@@ -200,6 +201,7 @@ class Settings:
             "notify_on_failure",
             "skip_previously_downloaded",
             "confirm_downloads",
+            "confirm_delete",
             "category_routing_enabled",
             "auto_resume_on_reconnect",
             "schedule_enabled",

@@ -2052,3 +2052,193 @@ def test_p2_settings_page_profile_item_limit_roundtrip(qt_app: object) -> None:
     for expected in (100, 300, 1000, 0, 750):
         page.load_settings(Settings(profile_item_limit=expected).to_dict())
         assert page.values()["profile_item_limit"] == expected
+
+
+def test_p2_delete_local_path_recycle_bin_and_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify confirm_delete setting validation and Recycle Bin deletion helper."""
+    import sys
+    from mediaforge.core.config import Settings
+    from mediaforge.core.errors import SettingsError
+    from mediaforge.services import system as sys_svc
+
+    # 1. Settings validation & serialization
+    assert Settings().confirm_delete is True
+    assert Settings.from_dict({}).confirm_delete is True
+    assert Settings.from_dict(Settings(confirm_delete=False).to_dict()).confirm_delete is False
+    with pytest.raises(SettingsError):
+        Settings(confirm_delete="yes")  # type: ignore[arg-type]
+
+    # 2. Recycle Bin preferred when permanent=False on win32 (mocked so OS Recycle Bin stays clean)
+    f1 = tmp_path / "video.mp4"
+    f1.write_bytes(b"abc")
+    rb_calls: list[Path] = []
+
+    def _fake_rb_ok(path: Path) -> bool:
+        rb_calls.append(path)
+        path.unlink(missing_ok=True)
+        return True
+
+    monkeypatch.setattr(sys_svc.sys, "platform", "win32")
+    monkeypatch.setattr(sys_svc, "_move_to_windows_recycle_bin", _fake_rb_ok)
+    assert sys_svc.delete_local_path(f1) is True
+    assert rb_calls == [f1]
+    assert not f1.exists()
+
+    # 3. Fallback when Recycle Bin helper returns False
+    f2 = tmp_path / "fallback.mp4"
+    f2.write_bytes(b"xyz")
+    monkeypatch.setattr(sys_svc, "_move_to_windows_recycle_bin", lambda _p: False)
+    assert sys_svc.delete_local_path(f2) is True
+    assert not f2.exists()
+
+    # 4. Permanent delete skips Recycle Bin for both file and directory
+    f3 = tmp_path / "perm.mp4"
+    f3.write_bytes(b"123")
+    d1 = tmp_path / "perm_dir"
+    d1.mkdir()
+    (d1 / "inner.jpg").write_bytes(b"img")
+    called_unexpected: list[Path] = []
+    monkeypatch.setattr(
+        sys_svc,
+        "_move_to_windows_recycle_bin",
+        lambda p: called_unexpected.append(p) or False,
+    )
+    assert sys_svc.delete_local_path(f3, permanent=True) is True
+    assert sys_svc.delete_local_path(d1, permanent=True) is True
+    assert called_unexpected == []
+    assert not f3.exists() and not d1.exists()
+    del sys
+
+
+@pytest.mark.ui
+def test_p2_idm_confirm_delete_dialog_batch_and_controller(
+    qt_app: object, tmp_path: Path
+) -> None:
+    """Verify IDM-style ConfirmDeleteDialog, Queue/History batch signals, and Settings toggle."""
+    del qt_app
+    from PySide6.QtCore import QItemSelectionModel
+    from mediaforge.core.config import Settings
+    from mediaforge.ui.controller import ApplicationController
+    from mediaforge.ui.dialogs import ConfirmDeleteDialog
+    from mediaforge.ui.pages.history import HistoryPage
+    from mediaforge.ui.pages.queue import QueuePage
+    from mediaforge.ui.pages.settings import SettingsPage
+
+    # 1. SettingsPage confirm_delete roundtrip
+    spage = SettingsPage()
+    spage.load_settings(Settings(confirm_delete=False).to_dict())
+    assert spage.values()["confirm_delete"] is False
+    spage.load_settings(Settings(confirm_delete=True).to_dict())
+    assert spage.values()["confirm_delete"] is True
+
+    # 2. ConfirmDeleteDialog single vs batch + safety interlocks
+    single_no_disk = ConfirmDeleteDialog(
+        item_count=1,
+        single_title="My Video",
+        disk_file_count=0,
+        source_label="MediaForge queue",
+    )
+    assert '"My Video"' in single_no_disk.subtitle_label.text()
+    assert single_no_disk.delete_files_checkbox.isEnabled() is False
+    assert single_no_disk.delete_files is False
+
+    batch_dlg = ConfirmDeleteDialog(
+        item_count=3,
+        disk_file_count=2,
+        source_label="MediaForge queue",
+    )
+    assert "3 selected downloads" in batch_dlg.subtitle_label.text()
+    assert batch_dlg.delete_files_checkbox.isEnabled() is True
+    assert batch_dlg.yes_button.property("role") == "primary"
+
+    batch_dlg.dont_ask_checkbox.setChecked(True)
+    assert batch_dlg.dont_show_again is True
+    batch_dlg.delete_files_checkbox.setChecked(True)
+    assert batch_dlg.delete_files is True
+    assert batch_dlg.dont_ask_checkbox.isEnabled() is False
+    assert batch_dlg.dont_show_again is False
+    assert batch_dlg.yes_button.property("role") == "danger"
+    assert batch_dlg.yes_button.text() == "Delete Files"
+
+    batch_dlg.delete_files_checkbox.setChecked(False)
+    assert batch_dlg.dont_ask_checkbox.isEnabled() is True
+    assert batch_dlg.yes_button.property("role") == "primary"
+    assert batch_dlg.yes_button.text() == "Yes"
+
+    disk_dlg = ConfirmDeleteDialog(
+        item_count=2,
+        disk_file_count=2,
+        default_delete_files=True,
+        show_dont_ask_again=False,
+    )
+    assert disk_dlg.delete_files is True
+    assert disk_dlg.dont_ask_checkbox.isHidden() is True
+    assert disk_dlg.yes_button.property("role") == "danger"
+
+    # 3. QueuePage emits ONE batch signal for multi-row selection
+    qpage = QueuePage()
+    qpage.set_jobs(
+        [
+            {"id": "job-1", "title": "First", "state": "completed"},
+            {"id": "job-2", "title": "Second", "state": "completed"},
+        ]
+    )
+    sel_q = qpage.table.selectionModel()
+    assert sel_q is not None
+    sel_q.select(
+        qpage.model.index(0, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+    sel_q.select(
+        qpage.model.index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+    q_batches: list[list[str]] = []
+    q_singles: list[str] = []
+    qpage.remove_batch_requested.connect(q_batches.append)
+    qpage.remove_requested.connect(q_singles.append)
+    qpage.remove_btn.click()
+    assert len(q_batches) == 1
+    assert set(q_batches[0]) == {"job-1", "job-2"}
+    assert q_singles == []
+
+    # 4. HistoryPage emits ONE batch signal for multi-row selection
+    hpage = HistoryPage()
+    hpage.set_records(
+        [
+            {"id": "h1", "title": "Hist 1", "output_path": str(tmp_path / "a.mp4")},
+            {"id": "h2", "title": "Hist 2", "output_path": str(tmp_path / "b.mp4")},
+        ]
+    )
+    sel_h = hpage.table.selectionModel()
+    assert sel_h is not None
+    sel_h.select(
+        hpage.proxy.index(0, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+    sel_h.select(
+        hpage.proxy.index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+    )
+    h_batches: list[list[object]] = []
+    h_disk_batches: list[list[object]] = []
+    hpage.remove_batch_requested.connect(h_batches.append)
+    hpage.delete_files_batch_requested.connect(h_disk_batches.append)
+    hpage.remove_btn.click()
+    assert len(h_batches) == 1 and len(h_batches[0]) == 2
+    hpage._emit_delete_files_selected()
+    assert len(h_disk_batches) == 1 and len(h_disk_batches[0]) == 2
+
+    # 5. Controller never deletes disk files silently when confirm_delete=False
+    fake_ctrl = SimpleNamespace(settings=Settings(confirm_delete=False))
+    confirmed, delete_files = ApplicationController._confirm_deletion(
+        fake_ctrl,  # type: ignore[arg-type]
+        item_count=2,
+        single_title=None,
+        disk_files=[tmp_path / "x.mp4"],
+        source_label="MediaForge queue",
+        default_delete_files=False,
+    )
+    assert (confirmed, delete_files) == (True, False)

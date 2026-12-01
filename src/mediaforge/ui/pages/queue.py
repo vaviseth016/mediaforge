@@ -635,6 +635,7 @@ class QueuePage(QWidget):
     cancel_requested = Signal(str)
     retry_requested = Signal(str)
     remove_requested = Signal(str)
+    remove_batch_requested = Signal(list)
     open_file_requested = Signal(str)
     open_folder_requested = Signal(str)
     copy_url_requested = Signal(str)
@@ -781,9 +782,11 @@ class QueuePage(QWidget):
             if text == "Remove":
                 button.setMinimumWidth(120)
                 self.remove_btn = button
-            button.clicked.connect(
-                lambda _checked=False, target=signal: self._emit_selected(target)
-            )
+                button.clicked.connect(self._emit_remove_selected)
+            else:
+                button.clicked.connect(
+                    lambda _checked=False, target=signal: self._emit_selected(target)
+                )
             controls.addWidget(button)
         controls.addStretch()
         open_file_btn = QPushButton(tr("Open File"))
@@ -919,7 +922,7 @@ class QueuePage(QWidget):
 
     def _handle_clear_clicked(self) -> None:
         if self._selected_jobs():
-            self._emit_selected(self.remove_requested)
+            self._emit_remove_selected()
         else:
             self.clear_completed_requested.emit()
 
@@ -954,16 +957,24 @@ class QueuePage(QWidget):
     def _selected_job(self) -> dict[str, Any] | None:
         return self.model.job_for_index(self._selected_index())
 
-    def _emit_selected(self, signal: Any) -> None:
-        jobs = self._selected_jobs()
-        if not jobs:
-            return
+    def _selected_job_ids(self) -> list[str]:
+        ids: list[str] = []
         seen: set[str] = set()
-        for job in jobs:
+        for job in self._selected_jobs():
             job_id = str(job.get("parent_id") or job.get("id") or "")
             if job_id and job_id not in seen:
                 seen.add(job_id)
-                signal.emit(job_id)
+                ids.append(job_id)
+        return ids
+
+    def _emit_remove_selected(self) -> None:
+        ids = self._selected_job_ids()
+        if ids:
+            self.remove_batch_requested.emit(ids)
+
+    def _emit_selected(self, signal: Any) -> None:
+        for job_id in self._selected_job_ids():
+            signal.emit(job_id)
 
     def _emit_details(self, index: ModelIndex) -> None:
         job = self.model.job_for_index(index)
@@ -1014,7 +1025,7 @@ class QueuePage(QWidget):
                 self.copy_url_requested,
                 ["\n".join(urls)] if urls else [],
             ),
-            (f"{tr('Remove')}{suffix}", self.remove_requested, job_ids),
+            (f"{tr('Remove')}{suffix}", self.remove_batch_requested, job_ids),
         ]
         action_icons: list[str] = [
             "pause",
@@ -1029,9 +1040,16 @@ class QueuePage(QWidget):
         for (label, signal, values), icon_key in zip(batch_actions, action_icons):
             action = QAction(label, menu)
             action.setIcon(get_menu_icon(icon_key, size=14))
-            action.triggered.connect(
-                lambda _checked=False, s=signal, vals=values: [s.emit(v) for v in vals if v]
-            )
+            if signal is self.remove_batch_requested:
+                action.triggered.connect(
+                    lambda _checked=False, vals=values: (
+                        self.remove_batch_requested.emit(vals) if vals else None
+                    )
+                )
+            else:
+                action.triggered.connect(
+                    lambda _checked=False, s=signal, vals=values: [s.emit(v) for v in vals if v]
+                )
             menu.addAction(action)
         menu.addSeparator()
         columns_menu = menu.addMenu(tr("Columns"))
@@ -1060,7 +1078,7 @@ class QueuePage(QWidget):
 
     def keyPressEvent(self, event: Any) -> None:
         if event.key() == Qt.Key.Key_Delete:
-            self._emit_selected(self.remove_requested)
+            self._emit_remove_selected()
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
